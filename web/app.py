@@ -19,7 +19,6 @@ from web.config import (
     AppConfig,
     load_config,
     normalize_team_domain,
-    parse_allowed_emails,
     save_config,
     validate_output_dir,
 )
@@ -442,7 +441,6 @@ def create_app(
             require_cf_access=request.form.get("require_cf_access") == "1",
             cf_access_team_domain=normalize_team_domain(request.form.get("cf_access_team_domain") or ""),
             cf_access_aud=(request.form.get("cf_access_aud") or "").strip(),
-            allowed_emails=parse_allowed_emails(request.form.get("allowed_emails") or ""),
             compile_model_default=request.form.get("compile_model_default") == "1",
             low_vram_default=request.form.get("low_vram_default") == "1",
             yt_dlp_remote_components=request.form.get("yt_dlp_remote_components") == "1",

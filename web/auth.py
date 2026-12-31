@@ -99,11 +99,6 @@ def authenticate_request(req: Request, cfg: AppConfig) -> tuple[bool, str, str]:
         if jwt_email and jwt_email.lower() != email.lower():
             return False, "", "Cloudflare Access token email does not match authenticated header."
 
-    if cfg.allowed_emails:
-        allowed_set = {addr.strip().lower() for addr in cfg.allowed_emails if addr.strip()}
-        if email.lower() not in allowed_set:
-            return False, "", f"User '{email}' is not in the configured allowed emails list."
-
     return True, email, ""
 
 

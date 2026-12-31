@@ -90,7 +90,7 @@
                         <input type="checkbox" name="require_cf_access" value="1" {% if cfg.require_cf_access %}checked{% endif %}>
                         Reject proxied requests without Cloudflare Access login headers
                     </label>
-                    <div class="hint">Direct local requests to <span class="mono">http://127.0.0.1:{{ cfg.port }}</span> are always allowed on this PC.</div>
+                    <div class="hint">Direct local requests to <span class="mono">http://127.0.0.1:{{ cfg.port }}</span> are always allowed on this PC. Control who can log in directly using your Cloudflare Zero Trust Access policies.</div>
                 </td>
             </tr>
             <tr>
@@ -106,14 +106,6 @@
                 <td>
                     <input type="text" id="cf_access_aud" name="cf_access_aud" class="wide"
                            value="{{ cfg.cf_access_aud }}" placeholder="Copy from Zero Trust Access Application overview">
-                </td>
-            </tr>
-            <tr>
-                <th><label for="allowed_emails">Allowed Emails:</label></th>
-                <td>
-                    <textarea id="allowed_emails" name="allowed_emails" rows="3" class="wide"
-                              placeholder="you@example.com">{{ cfg.allowed_emails|join('\n') }}</textarea>
-                    <div class="hint">Optional extra allowlist (one email per line, or comma-separated). Leave blank to allow anyone approved by your Cloudflare Access policy.</div>
                 </td>
             </tr>
         </table>

@@ -125,7 +125,6 @@ class ConfigAndPathTest(unittest.TestCase):
                 yt_dlp_cookies_browser="chrome",
                 cf_access_team_domain="https://MyTeam/",
                 cf_access_aud="aud-123",
-                allowed_emails=["Alice@Example.com", "bob@example.com"],
             )
             save_config(updated, cfg_path)
             loaded = load_config(cfg_path)
@@ -133,7 +132,12 @@ class ConfigAndPathTest(unittest.TestCase):
             self.assertEqual(loaded.yt_dlp_cookies_browser, "chrome")
             self.assertEqual(loaded.cf_access_team_domain, "myteam.cloudflareaccess.com")
             self.assertEqual(loaded.cf_access_aud, "aud-123")
-            self.assertEqual(loaded.allowed_emails, ["alice@example.com", "bob@example.com"])
+
+            # Legacy config.json containing removed allowed_emails key still loads cleanly
+            legacy_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            legacy_data["allowed_emails"] = ["old@example.com"]
+            cfg_path.write_text(json.dumps(legacy_data), encoding="utf-8")
+            self.assertEqual(load_config(cfg_path).cf_access_aud, "aud-123")
 
     def test_normalize_team_domain(self) -> None:
         self.assertEqual(normalize_team_domain("myteam"), "myteam.cloudflareaccess.com")
@@ -248,7 +252,7 @@ class AuthAndRoutesTest(unittest.TestCase):
         self.assertEqual(settings.status_code, 200)
         self.assertIn("Cloudflare Access", settings.get_data(as_text=True))
 
-    def test_cloudflare_access_headers_and_allowlist(self) -> None:
+    def test_cloudflare_access_headers(self) -> None:
         # Missing headers on proxied request -> 403
         resp = self.client.get("/", headers={"Cf-Ray": "abc123", "Host": "stems.danish-khalled.com"})
         self.assertEqual(resp.status_code, 403)
@@ -257,31 +261,19 @@ class AuthAndRoutesTest(unittest.TestCase):
         health = self.client.get("/health", headers={"Cf-Ray": "abc123", "Host": "stems.danish-khalled.com"})
         self.assertEqual(health.status_code, 200)
 
-        # Present headers without team/aud configured -> allowed and shows email
-        ok = self.client.get(
-            "/",
-            headers={
-                "Cf-Ray": "abc123",
-                "Host": "stems.danish-khalled.com",
-                "Cf-Access-Jwt-Assertion": "opaque-token",
-                "Cf-Access-Authenticated-User-Email": "danish@example.com",
-            },
-        )
-        self.assertEqual(ok.status_code, 200)
-        self.assertIn("danish@example.com", ok.get_data(as_text=True))
-
-        # Allowlist blocks other emails
-        save_config(AppConfig(output_dir=str(self.out_dir), allowed_emails=["danish@example.com"]), self.cfg_path)
-        blocked = self.client.get(
-            "/",
-            headers={
-                "Cf-Ray": "abc123",
-                "Host": "stems.danish-khalled.com",
-                "Cf-Access-Jwt-Assertion": "opaque-token",
-                "Cf-Access-Authenticated-User-Email": "stranger@example.com",
-            },
-        )
-        self.assertEqual(blocked.status_code, 403)
+        # Any email authenticated by Cloudflare Zero Trust is allowed
+        for email in ("danish@example.com", "friend@example.com"):
+            ok = self.client.get(
+                "/",
+                headers={
+                    "Cf-Ray": "abc123",
+                    "Host": "stems.danish-khalled.com",
+                    "Cf-Access-Jwt-Assertion": "opaque-token",
+                    "Cf-Access-Authenticated-User-Email": email,
+                },
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertIn(email, ok.get_data(as_text=True))
 
     def test_cloudflare_access_rs256_jwt_verification(self) -> None:
         private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -295,7 +287,6 @@ class AuthAndRoutesTest(unittest.TestCase):
                 output_dir=str(self.out_dir),
                 cf_access_team_domain="myteam",
                 cf_access_aud=aud,
-                allowed_emails=["danish@example.com"],
             ),
             self.cfg_path,
         )
@@ -361,14 +352,14 @@ class AuthAndRoutesTest(unittest.TestCase):
                 "require_cf_access": "1",
                 "cf_access_team_domain": "myteam",
                 "cf_access_aud": "aud1",
-                "allowed_emails": "one@example.com\ntwo@example.com",
             },
         )
         self.assertEqual(resp.status_code, 200)
         self.assertIn("Settings saved.", resp.get_data(as_text=True))
         cfg = load_config(self.cfg_path)
         self.assertEqual(cfg.yt_dlp_cookies_browser, "firefox")
-        self.assertEqual(cfg.allowed_emails, ["one@example.com", "two@example.com"])
+        self.assertEqual(cfg.cf_access_team_domain, "myteam.cloudflareaccess.com")
+        self.assertEqual(cfg.cf_access_aud, "aud1")
 
         # CSRF cross-origin POST rejected
         csrf_resp = self.client.post(
