@@ -48,10 +48,10 @@
                     <div id="job-progress-fill" class="progress-fill" style="width: {{ job.progress_pct }}%;"></div>
                 </div>
                 <div id="job-progress-text" class="hint mono">
-                    {% if job.chunks_total > 0 %}
-                    Chunk {{ job.chunks_done }}/{{ job.chunks_total }} ({{ "%.0f"|format(job.progress_pct) }}%)
-                    | Elapsed: {{ "%.0f"|format(job.elapsed_seconds) }}s
-                    | ETA: {% if job.eta_seconds is not none %}{{ "%.0f"|format(job.eta_seconds) }}s{% else %}--{% endif %}
+                    {% if job.stage_total > 1 %}
+                    Step {{ job.stage_index }}/{{ job.stage_total }} ({{ job.stage_label }}) | Chunk {{ job.chunks_done }}/{{ job.chunks_total }} | Overall: {{ "%.0f"|format(job.progress_pct) }}% | Elapsed: {{ job.elapsed_seconds|duration }} | ETA: {{ job.eta_seconds|duration }}
+                    {% elif job.chunks_total > 0 %}
+                    Chunk {{ job.chunks_done }}/{{ job.chunks_total }} ({{ "%.0f"|format(job.progress_pct) }}%) | Elapsed: {{ job.elapsed_seconds|duration }} | ETA: {{ job.eta_seconds|duration }}
                     {% elif job.progress_pct > 0 %}
                     {{ "%.0f"|format(job.progress_pct) }}%
                     {% else %}
@@ -250,7 +250,13 @@
                     pf.style.width = pct + "%";
                 }
                 if (pt) {
-                    if (job.chunks_total > 0) {
+                    if ((job.stage_total || 0) > 1) {
+                        pt.textContent = "Step " + job.stage_index + "/" + job.stage_total +
+                            " (" + (job.stage_label || "") + ") | Chunk " + job.chunks_done + "/" +
+                            job.chunks_total + " | Overall: " + Math.round(job.progress_pct || 0) +
+                            "% | Elapsed: " + formatDur(job.elapsed_seconds) + " | ETA: " +
+                            formatDur(job.eta_seconds);
+                    } else if (job.chunks_total > 0) {
                         pt.textContent = "Chunk " + job.chunks_done + "/" + job.chunks_total +
                             " (" + Math.round(job.progress_pct || 0) + "%) | Elapsed: " +
                             formatDur(job.elapsed_seconds) + " | ETA: " + formatDur(job.eta_seconds);

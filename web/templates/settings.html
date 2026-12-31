@@ -65,9 +65,9 @@
                 <td>
                     <label>
                         <input type="checkbox" name="split_guitar_default" value="1" {% if cfg.split_guitar_default %}checked{% endif %}>
-                        Enable Hybrid Guitar Split (<span class="mono">BS-RoFormer-SW</span> on <span class="mono">other.wav</span>) by default
+                        Automatically run Hybrid Guitar Split (<span class="mono">BS-RoFormer-SW</span> on <span class="mono">other.wav</span>) after Stem Fission
                     </label>
-                    <div class="hint">Splits <span class="mono">other.wav</span> into <span class="mono">guitar.wav</span> and <span class="mono">other_no_guitar.wav</span> so guitar backing tracks keep organ/piano/keys intact. Downloads a 667 MB checkpoint once on first use.</div>
+                    <div class="hint">Enabled by default. Runs right after Stem Fission finishes to split <span class="mono">other.wav</span> into <span class="mono">guitar.wav</span> and <span class="mono">other_no_guitar.wav</span> so guitar backing tracks keep organ/piano/keys intact. Downloads a 667 MB checkpoint once on first use.</div>
                 </td>
             </tr>
             <tr>

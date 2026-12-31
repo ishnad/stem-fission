@@ -25,6 +25,7 @@ from web.config import (
 from web.worker import (
     COMBINE_PRESETS,
     JobManager,
+    format_duration,
     resolve_combine_preset,
     sanitize_folder_name,
     triton_available,
@@ -66,6 +67,7 @@ def create_app(
     app.config["MAX_CONTENT_LENGTH"] = _MAX_UPLOAD_BYTES
     app.config["CONFIG_PATH"] = cfg_path
     app.config["TMP_DIR"] = work_tmp
+    app.jinja_env.filters["duration"] = format_duration
 
     manager = JobManager(
         jobs_path=jb_path,

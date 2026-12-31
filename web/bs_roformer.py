@@ -454,6 +454,21 @@ def _build_window(chunk_size: int, fade_size: int) -> Tensor:
     return window
 
 
+def estimate_bs_roformer_chunks(
+    num_samples: int,
+    *,
+    chunk_size: int = BS_ROFORMER_SW_CHUNK_SIZE,
+    overlap: int = BS_ROFORMER_SW_OVERLAP,
+) -> int:
+    """Returns the exact number of overlap-add chunks BS-RoFormer-SW will process."""
+    if num_samples <= 0:
+        return 0
+    step = max(1, chunk_size // max(1, overlap))
+    border = chunk_size - step
+    total_len = num_samples + 2 * border if (num_samples > 2 * border and border > 0) else num_samples
+    return len(range(0, total_len, step))
+
+
 @torch.inference_mode()
 def separate_guitar_from_other(
     other_waveform: Tensor,
@@ -535,10 +550,17 @@ def separate_guitar_from_other(
             result[:, start : start + seg_len] += guitar_chunk * win
             counter[start : start + seg_len] += win
 
-            recent_durations.append(time.monotonic() - c_t0)
+            chunk_dt = time.monotonic() - c_t0
+            if not (device.type == "cuda" and idx == 1 and total_chunks > 1):
+                recent_durations.append(chunk_dt)
             elapsed = time.monotonic() - t_start
             remaining = total_chunks - idx
-            eta = (sum(recent_durations) / len(recent_durations)) * remaining if remaining > 0 else 0.0
+            if remaining == 0:
+                eta: float | None = 0.0
+            elif recent_durations:
+                eta = (sum(recent_durations) / len(recent_durations)) * remaining
+            else:
+                eta = None
             if on_progress is not None:
                 on_progress(idx, total_chunks, elapsed, eta)
 

@@ -29,10 +29,10 @@ import torch.nn.functional as F
 import torchaudio
 
 import stem_fission.separator as _sep_mod
-from stem_fission import StemSeparator, load_audio, save_wav
+from stem_fission import MODELS, QUALITY, StemSeparator, load_audio, save_wav
 from stem_fission.pipeline import CHUNK_LENGTH
 from stem_fission.separator import CHANNELS, HEAD_DIM, HOP_LENGTH, SAMPLE_RATE, SpectralAttention, TransformerBlock
-from web.bs_roformer import separate_guitar_from_other
+from web.bs_roformer import estimate_bs_roformer_chunks, separate_guitar_from_other
 from web.config import AppConfig, DATA_DIR, JOBS_PATH, TMP_DIR, validate_output_dir
 
 os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(DATA_DIR / "inductor_cache"))
@@ -828,6 +828,272 @@ def _separate_with_progress(
     return {stem: stems_result[stem] for stem in separator.stems}
 
 
+def estimate_stem_fission_chunks(num_samples: int, *, overlap: int, extend_edges: bool) -> int:
+    """Returns the exact number of 8-second chunks StemSeparator will process."""
+    if num_samples <= 0:
+        return 0
+    hop = CHUNK_LENGTH // max(1, overlap)
+    margin = CHUNK_LENGTH - hop
+    padding = margin if extend_edges and num_samples > 2 * margin else 0
+    if extend_edges:
+        return len(range(0, padding + num_samples, hop))
+    last = max(0, num_samples - CHUNK_LENGTH)
+    return len(range(0, last, hop)) + 1
+
+
+@dataclass(frozen=True)
+class StagePlan:
+    key: str
+    label: str
+    load_label: str
+    est_chunks: int
+    est_sec_per_chunk: float
+    est_seconds: float
+    weight: float = 0.0
+
+
+def estimate_stem_fission_stage_timing(
+    model_name: str,
+    stems: list[str] | tuple[str, ...],
+    quality: str,
+    num_samples: int,
+    *,
+    is_cuda: bool,
+    compile_model: bool,
+    low_vram: bool,
+) -> tuple[int, float, float]:
+    """Estimates (chunks, sec_per_chunk, total_seconds) calibrated on RTX 3070 Ti 8 GB."""
+    spec = MODELS[model_name]
+    q_name = quality.strip() if (quality and quality.strip() in QUALITY) else spec.default_quality
+    passes, overlap = QUALITY[q_name]
+    chunks = estimate_stem_fission_chunks(num_samples, overlap=overlap, extend_edges=spec.extend_edges)
+    active_seps = max(
+        1,
+        sum(
+            1
+            for names in spec.separator_weights
+            if (spec.residual in stems or not set(names).isdisjoint(stems))
+        ),
+    )
+    eff_passes = passes if spec.separator.refinement_passes > 0 else 1
+
+    if model_name == "v1-Small":
+        sec_per_chunk = 0.35
+    else:
+        sec_per_chunk = 0.45 + active_seps * eff_passes * 0.92
+
+    if not is_cuda:
+        sec_per_chunk *= 12.0
+    elif low_vram:
+        sec_per_chunk *= 1.75
+    elif not (compile_model and triton_available() and model_name != "v1-Small"):
+        sec_per_chunk *= 1.50
+
+    overhead = (
+        15.0
+        if (is_cuda and compile_model and not low_vram and triton_available() and model_name != "v1-Small")
+        else 4.0
+    )
+    est_seconds = max(1.0, chunks * sec_per_chunk + overhead)
+    return chunks, sec_per_chunk, est_seconds
+
+
+def build_stage_plan(job: "Job", num_samples: int, *, is_cuda: bool) -> list[StagePlan]:
+    """Builds the ordered, time-weighted list of inference stages for a job."""
+    raw: list[StagePlan] = []
+
+    if job.low_vram:
+        primary_label = f"Separating ({job.model} / Low-VRAM)"
+    elif job.compile_model and job.model != "v1-Small":
+        primary_label = f"Separating ({job.model} / Fast)"
+    else:
+        primary_label = f"Separating ({job.model})"
+
+    p_chunks, p_spc, p_sec = estimate_stem_fission_stage_timing(
+        job.model,
+        job.stems,
+        job.quality,
+        num_samples,
+        is_cuda=is_cuda,
+        compile_model=job.compile_model,
+        low_vram=job.low_vram,
+    )
+    raw.append(
+        StagePlan(
+            key="primary",
+            label=primary_label,
+            load_label=f"Loading {job.model} model",
+            est_chunks=p_chunks,
+            est_sec_per_chunk=p_spc,
+            est_seconds=p_sec,
+        )
+    )
+
+    if job.split_guitar and job.model in ("v1-Large", "v1-Small") and "other" in job.stems:
+        g_chunks = estimate_bs_roformer_chunks(num_samples)
+        g_spc = 0.50 if is_cuda else 6.0
+        g_overhead = 10.0 if is_cuda else 4.0
+        g_sec = max(1.0, g_chunks * g_spc + g_overhead)
+        raw.append(
+            StagePlan(
+                key="split_guitar",
+                label="Splitting guitar (BS-RoFormer-SW)",
+                load_label="Loading BS-RoFormer-SW model",
+                est_chunks=g_chunks,
+                est_sec_per_chunk=g_spc,
+                est_seconds=g_sec,
+            )
+        )
+
+    if job.dereverb_vocals and job.model in ("v1-Large", "v1-Small") and "vocals" in job.stems:
+        if job.low_vram:
+            d_label = "Dereverbing vocals (Low-VRAM)"
+        elif job.compile_model:
+            d_label = "Dereverbing vocals (Fast)"
+        else:
+            d_label = "Dereverbing vocals"
+        d_chunks, d_spc, d_sec = estimate_stem_fission_stage_timing(
+            "dereverb-v1-Large",
+            ("vocals", "reverb"),
+            "",
+            num_samples,
+            is_cuda=is_cuda,
+            compile_model=job.compile_model,
+            low_vram=job.low_vram,
+        )
+        raw.append(
+            StagePlan(
+                key="dereverb",
+                label=d_label,
+                load_label="Loading dereverb-v1-Large model",
+                est_chunks=d_chunks,
+                est_sec_per_chunk=d_spc,
+                est_seconds=d_sec,
+            )
+        )
+
+    total_est = sum(s.est_seconds for s in raw) or 1.0
+    return [
+        StagePlan(
+            key=s.key,
+            label=s.label,
+            load_label=s.load_label,
+            est_chunks=s.est_chunks,
+            est_sec_per_chunk=s.est_sec_per_chunk,
+            est_seconds=s.est_seconds,
+            weight=s.est_seconds / total_est,
+        )
+        for s in raw
+    ]
+
+
+class MultiStageProgress:
+    """Maps per-model chunk callbacks onto monotonic time-weighted overall progress and ETA."""
+
+    def __init__(self, stages: list[StagePlan], *, start_time: float | None = None) -> None:
+        if not stages:
+            raise ValueError("MultiStageProgress requires at least one stage.")
+        self.stages = list(stages)
+        self.start_time = time.monotonic() if start_time is None else start_time
+        self._prefix_pct: list[float] = []
+        running = 0.0
+        for st in self.stages:
+            self._prefix_pct.append(running)
+            running += st.weight * 100.0
+        self._max_overall_pct = 0.0
+
+    def remaining_future_eta(self, stage_idx: int) -> float:
+        return sum(s.est_seconds for s in self.stages[stage_idx + 1 :])
+
+    def elapsed(self, now: float | None = None) -> float:
+        cur = time.monotonic() if now is None else now
+        return max(0.0, cur - self.start_time)
+
+    def loading_update(self, stage_idx: int, *, now: float | None = None) -> dict:
+        st = self.stages[stage_idx]
+        total_stages = len(self.stages)
+        overall_pct = min(99.9, max(self._max_overall_pct, self._prefix_pct[stage_idx]))
+        self._max_overall_pct = overall_pct
+        el = self.elapsed(now)
+        eta: float | None = None if stage_idx == 0 else (st.est_seconds + self.remaining_future_eta(stage_idx))
+        stage_text = f"Step {stage_idx + 1}/{total_stages}: {st.load_label}" if total_stages > 1 else st.load_label
+        return {
+            "stage": stage_text,
+            "stage_index": stage_idx + 1,
+            "stage_total": total_stages,
+            "stage_label": st.load_label,
+            "chunks_done": 0,
+            "chunks_total": st.est_chunks,
+            "progress_pct": round(overall_pct, 1),
+            "elapsed_seconds": round(el, 1),
+            "eta_seconds": None if eta is None else round(eta, 1),
+        }
+
+    def chunk_update(
+        self,
+        stage_idx: int,
+        done: int,
+        total: int,
+        stage_eta: float | None,
+        *,
+        now: float | None = None,
+    ) -> dict:
+        st = self.stages[stage_idx]
+        total_stages = len(self.stages)
+        is_last_stage = stage_idx == total_stages - 1
+        frac = min(1.0, max(0.0, done / total)) if total > 0 else 0.0
+        raw_overall = self._prefix_pct[stage_idx] + st.weight * 100.0 * frac
+        if is_last_stage and total > 0 and done >= total:
+            raw_overall = 100.0
+        else:
+            raw_overall = min(99.9, raw_overall)
+        overall_pct = max(self._max_overall_pct, raw_overall)
+        self._max_overall_pct = overall_pct
+
+        el = self.elapsed(now)
+        future_eta = self.remaining_future_eta(stage_idx)
+        remaining_chunks = max(0, total - done)
+        if remaining_chunks == 0:
+            combined_eta: float | None = future_eta
+        elif stage_eta is not None:
+            combined_eta = max(0.0, stage_eta) + future_eta
+        elif done > 0:
+            combined_eta = remaining_chunks * st.est_sec_per_chunk + future_eta
+        elif stage_idx > 0:
+            combined_eta = st.est_seconds + future_eta
+        else:
+            combined_eta = None
+
+        if total_stages > 1:
+            if done == 0:
+                stage_text = f"Step {stage_idx + 1}/{total_stages}: {st.label} — Chunk 0/{total}"
+            else:
+                stage_text = (
+                    f"Step {stage_idx + 1}/{total_stages}: {st.label} — Chunk {done}/{total} "
+                    f"(Overall {overall_pct:.0f}%) | Elapsed {format_duration(el)} | ETA {format_duration(combined_eta)}"
+                )
+        else:
+            if done == 0:
+                stage_text = f"{st.label} — Chunk 0/{total}"
+            else:
+                stage_text = (
+                    f"{st.label} — Chunk {done}/{total} ({overall_pct:.0f}%) "
+                    f"| Elapsed {format_duration(el)} | ETA {format_duration(combined_eta)}"
+                )
+
+        return {
+            "stage": stage_text,
+            "stage_index": stage_idx + 1,
+            "stage_total": total_stages,
+            "stage_label": st.label,
+            "chunks_done": done,
+            "chunks_total": total,
+            "progress_pct": round(overall_pct, 1),
+            "elapsed_seconds": round(el, 1),
+            "eta_seconds": None if combined_eta is None else round(combined_eta, 1),
+        }
+
+
 @dataclass
 class Job:
     id: str
@@ -854,6 +1120,9 @@ class Job:
     title: str = ""
     status: str = "queued"  # "queued", "running", "done", "error", "cancelled"
     stage: str = "Queued"
+    stage_index: int = 0
+    stage_total: int = 0
+    stage_label: str = ""
     chunks_done: int = 0
     chunks_total: int = 0
     progress_pct: float = 0.0
@@ -1144,6 +1413,9 @@ class JobManager:
             stamp = datetime.now().strftime("%H:%M:%S")
             job.status = "queued"
             job.stage = "Queued: Hybrid Guitar Split (BS-RoFormer-SW)"
+            job.stage_index = 0
+            job.stage_total = 0
+            job.stage_label = ""
             job.chunks_done = 0
             job.chunks_total = 0
             job.progress_pct = 0.0
@@ -1198,6 +1470,9 @@ class JobManager:
                 job_id,
                 status="running",
                 stage="Loading BS-RoFormer-SW model",
+                stage_index=1,
+                stage_total=1,
+                stage_label="Loading BS-RoFormer-SW model",
                 chunks_done=0,
                 chunks_total=0,
                 progress_pct=0.0,
@@ -1214,7 +1489,21 @@ class JobManager:
                 "cpu" if job.device in ("", "auto") else job.device
             )
             target_device = torch.device(device_str)
-            label = "Splitting guitar (BS-RoFormer-SW)"
+            is_cuda = target_device.type == "cuda"
+            g_chunks = estimate_bs_roformer_chunks(other_wav.shape[1])
+            g_spc = 0.50 if is_cuda else 6.0
+            g_overhead = 10.0 if is_cuda else 4.0
+            g_stage = StagePlan(
+                key="split_guitar",
+                label="Splitting guitar (BS-RoFormer-SW)",
+                load_label="Loading BS-RoFormer-SW model",
+                est_chunks=g_chunks,
+                est_sec_per_chunk=g_spc,
+                est_seconds=max(1.0, g_chunks * g_spc + g_overhead),
+                weight=1.0,
+            )
+            tracker = MultiStageProgress([g_stage])
+            self._update_job(job_id, **tracker.loading_update(0))
             guitar, other_no_guitar = separate_guitar_from_other(
                 other_wav,
                 TARGET_SAMPLE_RATE,
@@ -1222,7 +1511,7 @@ class JobManager:
                 weights_dir=job.weights_dir.strip() or None,
                 cancel_event=cancel_event,
                 cancel_exc=JobCancelledError,
-                on_progress=self._make_progress_callback(job_id, label, log),
+                on_progress=self._make_stage_progress_callback(job_id, tracker, 0, log),
                 log_cb=log,
             )
 
@@ -1249,6 +1538,7 @@ class JobManager:
                 status="done",
                 stage="Done",
                 progress_pct=100.0,
+                elapsed_seconds=round(tracker.elapsed(), 1),
                 eta_seconds=0.0,
                 output_files=saved_files,
                 error="",
@@ -1306,6 +1596,27 @@ class JobManager:
 
         return _on_progress
 
+    def _make_stage_progress_callback(
+        self,
+        job_id: str,
+        tracker: MultiStageProgress,
+        stage_idx: int,
+        log: Callable[[str], None],
+    ) -> Callable[[int, int, float, float | None], None]:
+        last_logged_bucket = -1
+
+        def _on_progress(done: int, total: int, _elapsed: float, stage_eta: float | None) -> None:
+            nonlocal last_logged_bucket
+            updates = tracker.chunk_update(stage_idx, done, total, stage_eta)
+            self._update_job(job_id, **updates)
+            stage_pct = (100.0 * done / total) if total > 0 else 0.0
+            bucket = int(stage_pct // 10)
+            if done == 1 or done == total or (done > 0 and bucket > last_logged_bucket):
+                last_logged_bucket = bucket
+                log(updates["stage"])
+
+        return _on_progress
+
     def run_job_sync(self, job_id: str) -> None:
         """Executes a single job synchronously (used by the worker thread and tests)."""
         job = self.get_job(job_id)
@@ -1336,6 +1647,9 @@ class JobManager:
                 job_id,
                 status="running",
                 stage="Preparing input",
+                stage_index=0,
+                stage_total=0,
+                stage_label="",
                 started_at=_now_iso(),
                 error="",
                 chunks_done=0,
@@ -1408,7 +1722,16 @@ class JobManager:
             weights_arg = job.weights_dir.strip() or None
             quality_arg = job.quality.strip() or None
 
-            self._update_job(job_id, stage=f"Loading {job.model} model")
+            is_cuda = (job.device == "cuda") or (job.device in ("", "auto") and torch.cuda.is_available())
+            stages = build_stage_plan(job, waveform.shape[1], is_cuda=is_cuda)
+            stage_idx_by_key = {st.key: i for i, st in enumerate(stages)}
+            tracker = MultiStageProgress(stages)
+            primary_idx = stage_idx_by_key["primary"]
+            if len(stages) > 1:
+                summary = ", ".join(f"{i + 1}) {st.label}" for i, st in enumerate(stages))
+                log(f"Planned {len(stages)} stages: {summary}")
+
+            self._update_job(job_id, **tracker.loading_update(primary_idx))
             log(f"Loading model '{job.model}' (device={device_arg or 'auto'}, dtype={job.dtype or 'auto'})...")
             separator = StemSeparator.from_pretrained(
                 job.model,
@@ -1423,20 +1746,13 @@ class JobManager:
             if cancel_event.is_set():
                 raise JobCancelledError("Cancelled before separation.")
 
-            if job.low_vram:
-                label = f"Separating ({job.model} / Low-VRAM)"
-            elif job.compile_model and job.model != "v1-Small":
-                label = f"Separating ({job.model} / Fast)"
-            else:
-                label = f"Separating ({job.model})"
-            self._update_job(job_id, stage=label)
             log("Running source separation...")
             stems_out = _separate_with_progress(
                 separator,
                 waveform,
                 TARGET_SAMPLE_RATE,
                 cancel_event=cancel_event,
-                on_progress=self._make_progress_callback(job_id, label, log),
+                on_progress=self._make_stage_progress_callback(job_id, tracker, primary_idx, log),
                 low_vram=job.low_vram,
                 compile_model=job.compile_model,
                 model_name=job.model,
@@ -1465,31 +1781,66 @@ class JobManager:
                 saved_files.append(out_file.name)
                 log(f"Saved {out_file.name} (Stereo, {TARGET_SAMPLE_RATE} Hz, 32-bit float)")
 
-            run_dereverb = (
-                job.dereverb_vocals
-                and job.model in ("v1-Large", "v1-Small")
-                and "vocals" in stems_out
-            )
             run_split_guitar = (
                 job.split_guitar
                 and job.model in ("v1-Large", "v1-Small")
                 and "other" in stems_out
+                and "split_guitar" in stage_idx_by_key
+            )
+            run_dereverb = (
+                job.dereverb_vocals
+                and job.model in ("v1-Large", "v1-Small")
+                and "vocals" in stems_out
+                and "dereverb" in stage_idx_by_key
             )
             if run_split_guitar:
                 other_tensor = stems_out["other"].to("cpu", torch.float32).contiguous()
-
             if run_dereverb:
-                if cancel_event.is_set():
-                    raise JobCancelledError("Cancelled before dereverb pass.")
                 vocals_tensor = stems_out["vocals"].to("cpu", torch.float32).contiguous()
+
+            if run_split_guitar or run_dereverb:
                 del separator
                 separator = None
                 del stems_out
                 stems_out = None
                 _release_gpu_memory()
-                log("Released primary model from memory before dereverb pass.")
+                log("Released primary Stem Fission model from memory before next stage.")
 
-                self._update_job(job_id, stage="Loading dereverb-v1-Large model", chunks_done=0, chunks_total=0, progress_pct=0.0, eta_seconds=None)
+            if run_split_guitar and other_tensor is not None:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Cancelled before BS-RoFormer-SW guitar split.")
+                split_idx = stage_idx_by_key["split_guitar"]
+                self._update_job(job_id, **tracker.loading_update(split_idx))
+                bs_device_str = "cuda" if (device_arg is None and torch.cuda.is_available()) else (device_arg or "cpu")
+                guitar_wav, other_no_guitar = separate_guitar_from_other(
+                    other_tensor,
+                    TARGET_SAMPLE_RATE,
+                    device=torch.device(bs_device_str),
+                    weights_dir=weights_arg,
+                    cancel_event=cancel_event,
+                    cancel_exc=JobCancelledError,
+                    on_progress=self._make_stage_progress_callback(job_id, tracker, split_idx, log),
+                    log_cb=log,
+                )
+                save_wav(final_folder / "guitar.wav", guitar_wav.to("cpu", torch.float32).contiguous(), TARGET_SAMPLE_RATE)
+                save_wav(
+                    final_folder / "other_no_guitar.wav",
+                    other_no_guitar.to("cpu", torch.float32).contiguous(),
+                    TARGET_SAMPLE_RATE,
+                )
+                for fname in ("guitar.wav", "other_no_guitar.wav"):
+                    if fname not in saved_files:
+                        saved_files.append(fname)
+                log("Saved guitar.wav and other_no_guitar.wav (Stereo, 44100 Hz, 32-bit float)")
+                del other_tensor
+                other_tensor = None
+                _release_gpu_memory()
+
+            if run_dereverb and vocals_tensor is not None:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Cancelled before dereverb pass.")
+                dereverb_idx = stage_idx_by_key["dereverb"]
+                self._update_job(job_id, **tracker.loading_update(dereverb_idx))
                 log("Loading model 'dereverb-v1-Large' for vocal dereverberation...")
                 dereverb_sep = StemSeparator.from_pretrained(
                     "dereverb-v1-Large",
@@ -1499,20 +1850,13 @@ class JobManager:
                     dtype=dtype_arg,
                     weights_dir=weights_arg,
                 )
-                if job.low_vram:
-                    d_label = "Dereverbing vocals (Low-VRAM)"
-                elif job.compile_model:
-                    d_label = "Dereverbing vocals (Fast)"
-                else:
-                    d_label = "Dereverbing vocals"
-                self._update_job(job_id, stage=d_label)
                 log("Running dereverb-v1-Large on extracted vocals...")
                 dereverb_out = _separate_with_progress(
                     dereverb_sep,
                     vocals_tensor,
                     TARGET_SAMPLE_RATE,
                     cancel_event=cancel_event,
-                    on_progress=self._make_progress_callback(job_id, d_label, log),
+                    on_progress=self._make_stage_progress_callback(job_id, tracker, dereverb_idx, log),
                     low_vram=job.low_vram,
                     compile_model=job.compile_model,
                     model_name="dereverb-v1-Large",
@@ -1532,50 +1876,9 @@ class JobManager:
                 del dereverb_out
                 del dereverb_sep
                 dereverb_sep = None
+                del vocals_tensor
+                vocals_tensor = None
                 _release_gpu_memory()
-
-            if run_split_guitar and other_tensor is not None:
-                if cancel_event.is_set():
-                    raise JobCancelledError("Cancelled before BS-RoFormer-SW guitar split.")
-                if separator is not None:
-                    del separator
-                    separator = None
-                if stems_out is not None:
-                    del stems_out
-                    stems_out = None
-                _release_gpu_memory()
-                log("Released Stem Fission model from memory before BS-RoFormer-SW guitar split.")
-
-                self._update_job(
-                    job_id,
-                    stage="Loading BS-RoFormer-SW model",
-                    chunks_done=0,
-                    chunks_total=0,
-                    progress_pct=0.0,
-                    eta_seconds=None,
-                )
-                bs_device_str = "cuda" if (device_arg is None and torch.cuda.is_available()) else (device_arg or "cpu")
-                g_label = "Splitting guitar (BS-RoFormer-SW)"
-                guitar_wav, other_no_guitar = separate_guitar_from_other(
-                    other_tensor,
-                    TARGET_SAMPLE_RATE,
-                    device=torch.device(bs_device_str),
-                    weights_dir=weights_arg,
-                    cancel_event=cancel_event,
-                    cancel_exc=JobCancelledError,
-                    on_progress=self._make_progress_callback(job_id, g_label, log),
-                    log_cb=log,
-                )
-                save_wav(final_folder / "guitar.wav", guitar_wav.to("cpu", torch.float32).contiguous(), TARGET_SAMPLE_RATE)
-                save_wav(
-                    final_folder / "other_no_guitar.wav",
-                    other_no_guitar.to("cpu", torch.float32).contiguous(),
-                    TARGET_SAMPLE_RATE,
-                )
-                for fname in ("guitar.wav", "other_no_guitar.wav"):
-                    if fname not in saved_files:
-                        saved_files.append(fname)
-                log("Saved guitar.wav and other_no_guitar.wav (Stereo, 44100 Hz, 32-bit float)")
 
             if job.save_source_wav:
                 src_out = final_folder / "source.wav"
@@ -1600,6 +1903,7 @@ class JobManager:
                 status="done",
                 stage="Done",
                 progress_pct=100.0,
+                elapsed_seconds=round(tracker.elapsed(), 1),
                 eta_seconds=0.0,
                 finished_at=_now_iso(),
                 final_folder=str(final_folder),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import struct
 import subprocess
 import tempfile
@@ -33,14 +34,18 @@ from web.config import (
     normalize_team_domain,
     save_config,
 )
-from web.bs_roformer import BSRoformer, GUITAR_STEM_INDEX, separate_guitar_from_other
+from web.bs_roformer import BSRoformer, GUITAR_STEM_INDEX, estimate_bs_roformer_chunks, separate_guitar_from_other
 from web.worker import (
+    Job,
     JobManager,
+    MultiStageProgress,
     _apply_compiled_separators,
     _apply_low_vram_slicing,
     _fast_rope_context,
     _separate_with_progress,
+    build_stage_plan,
     combine_wav_stems,
+    estimate_stem_fission_chunks,
     format_duration,
     resolve_combine_preset,
     sanitize_folder_name,
@@ -121,6 +126,7 @@ class ConfigAndPathTest(unittest.TestCase):
             self.assertTrue(default_cfg.require_cf_access)
             self.assertTrue(default_cfg.compile_model_default)
             self.assertFalse(default_cfg.low_vram_default)
+            self.assertTrue(default_cfg.split_guitar_default)
 
             updated = AppConfig(
                 output_dir=r"C:\Temp\CustomStems",
@@ -249,6 +255,7 @@ class AuthAndRoutesTest(unittest.TestCase):
         self.assertIn("Stem Fission Web Utility", html)
         self.assertIn("44100 Hz, 32-bit float", html)
         self.assertIn(str(self.out_dir), html)
+        self.assertRegex(html, r'<input[^>]*name="split_guitar"[^>]*checked')
 
         settings = self.client.get("/settings")
         self.assertEqual(settings.status_code, 200)
@@ -447,16 +454,17 @@ class AuthAndRoutesTest(unittest.TestCase):
                 "output_dir": str(self.out_dir),
                 "public_hostname": "stems.danish-khalled.com",
                 "require_cf_access": "1",
-                # omit compile_model_default, low_vram_default, and yt_dlp_remote_components to verify False persistence
+                # omit compile_model_default, low_vram_default, split_guitar_default, and yt_dlp_remote_components to verify False persistence
             },
         )
         self.assertEqual(resp.status_code, 200)
         cfg = load_config(self.cfg_path)
         self.assertFalse(cfg.compile_model_default)
         self.assertFalse(cfg.low_vram_default)
+        self.assertFalse(cfg.split_guitar_default)
         self.assertFalse(cfg.yt_dlp_remote_components)
 
-        # Re-enable all three
+        # Re-enable all four
         resp2 = self.client.post(
             "/settings",
             data={
@@ -465,6 +473,7 @@ class AuthAndRoutesTest(unittest.TestCase):
                 "require_cf_access": "1",
                 "compile_model_default": "1",
                 "low_vram_default": "1",
+                "split_guitar_default": "1",
                 "yt_dlp_remote_components": "1",
             },
         )
@@ -472,9 +481,10 @@ class AuthAndRoutesTest(unittest.TestCase):
         cfg2 = load_config(self.cfg_path)
         self.assertTrue(cfg2.compile_model_default)
         self.assertTrue(cfg2.low_vram_default)
+        self.assertTrue(cfg2.split_guitar_default)
         self.assertTrue(cfg2.yt_dlp_remote_components)
 
-        # Legacy jobs.json record (without new progress/low_vram fields) loads cleanly
+        # Legacy jobs.json record (without new progress/low_vram/stage fields) loads cleanly
         legacy_path = Path(self._tmpdir.name) / "legacy_jobs.json"
         legacy_path.write_text(
             json.dumps(
@@ -507,6 +517,9 @@ class AuthAndRoutesTest(unittest.TestCase):
         self.assertTrue(loaded.remote_components)
         self.assertEqual(loaded.chunks_done, 0)
         self.assertEqual(loaded.chunks_total, 0)
+        self.assertEqual(loaded.stage_index, 0)
+        self.assertEqual(loaded.stage_total, 0)
+        self.assertEqual(loaded.stage_label, "")
         self.assertIsNone(loaded.eta_seconds)
 
     def test_cancel_queued_and_running_job(self) -> None:
@@ -989,6 +1002,264 @@ class HybridGuitarSplitTest(unittest.TestCase):
         self.assertIn("original stems kept", safe.error)
         self.assertIn("vocals.wav", safe.output_files)
         self.assertIn("guitar.wav", safe.output_files)
+
+    def test_estimate_chunks_and_stage_plan_weights(self) -> None:
+        freebird_samples = int(550.34 * 44100)
+        self.assertEqual(estimate_stem_fission_chunks(0, overlap=4, extend_edges=True), 0)
+        self.assertEqual(estimate_bs_roformer_chunks(0), 0)
+        self.assertEqual(estimate_stem_fission_chunks(freebird_samples, overlap=4, extend_edges=True), 279)
+        self.assertEqual(estimate_bs_roformer_chunks(freebird_samples), 85)
+
+        # Cross-check chunk estimator against real tiny BS-RoFormer run
+        tiny = BSRoformer(
+            dim=16,
+            depth=1,
+            stereo=True,
+            num_stems=6,
+            time_transformer_depth=1,
+            freq_transformer_depth=1,
+            freqs_per_bands=(512, 513),
+            dim_head=8,
+            heads=2,
+            attn_dropout=0.0,
+            ff_dropout=0.0,
+            mask_estimator_depth=2,
+            mlp_expansion_factor=2,
+        ).eval()
+        other = 0.1 * torch.randn(2, 44100)
+        seen_totals: list[int] = []
+        separate_guitar_from_other(
+            other,
+            44100,
+            device=torch.device("cpu"),
+            chunk_size=22050,
+            overlap=2,
+            model=tiny,
+            on_progress=lambda _d, t, _e, _eta: seen_totals.append(t),
+        )
+        self.assertEqual(
+            seen_totals[-1],
+            estimate_bs_roformer_chunks(other.shape[1], chunk_size=22050, overlap=2),
+        )
+
+        # Stage plan weights: v1-Large highest -> >90% Stage 1 on CUDA
+        large_job = Job(
+            id="p1",
+            created_at="2026-12-31 22:00:00",
+            source_type="upload",
+            source_label="fb.wav",
+            model="v1-Large",
+            stems=["vocals", "drums", "bass", "other"],
+            quality="highest",
+            device="cuda",
+            dtype="bfloat16",
+            dereverb_vocals=False,
+            save_source_wav=False,
+            output_dir=str(self.out_dir),
+            split_guitar=True,
+            compile_model=True,
+        )
+        large_stages = build_stage_plan(large_job, freebird_samples, is_cuda=True)
+        self.assertEqual([s.key for s in large_stages], ["primary", "split_guitar"])
+        self.assertAlmostEqual(sum(s.weight for s in large_stages), 1.0, places=6)
+        self.assertGreater(large_stages[0].weight, 0.90)
+
+        # Stage plan weights: v1-Small medium -> substantial Stage 2 weight (>35%)
+        small_job = Job(
+            id="p2",
+            created_at="2026-12-31 22:00:00",
+            source_type="upload",
+            source_label="fb.wav",
+            model="v1-Small",
+            stems=["vocals", "drums", "bass", "other"],
+            quality="medium",
+            device="cuda",
+            dtype="bfloat16",
+            dereverb_vocals=False,
+            save_source_wav=False,
+            output_dir=str(self.out_dir),
+            split_guitar=True,
+            compile_model=True,
+        )
+        small_stages = build_stage_plan(small_job, freebird_samples, is_cuda=True)
+        self.assertEqual([s.key for s in small_stages], ["primary", "split_guitar"])
+        self.assertAlmostEqual(sum(s.weight for s in small_stages), 1.0, places=6)
+        self.assertGreater(small_stages[1].weight, 0.35)
+
+    def test_multi_stage_progress_monotonic_and_combined_eta(self) -> None:
+        job = Job(
+            id="ms1",
+            created_at="2026-12-31 22:00:00",
+            source_type="upload",
+            source_label="song.wav",
+            model="v1-Small",
+            stems=["vocals", "drums", "bass", "other"],
+            quality="medium",
+            device="cuda",
+            dtype="bfloat16",
+            dereverb_vocals=False,
+            save_source_wav=False,
+            output_dir=str(self.out_dir),
+            split_guitar=True,
+            compile_model=True,
+        )
+        stages = build_stage_plan(job, int(550.34 * 44100), is_cuda=True)
+        tracker = MultiStageProgress(stages, start_time=100.0)
+        s2_est = stages[1].est_seconds
+
+        updates = [
+            tracker.loading_update(0, now=100.0),
+            tracker.chunk_update(0, 0, 10, None, now=101.0),
+            tracker.chunk_update(0, 1, 10, None, now=105.0),
+            tracker.chunk_update(0, 5, 10, 5.0, now=110.0),
+            tracker.chunk_update(0, 10, 10, 0.0, now=115.0),
+            tracker.loading_update(1, now=117.0),
+            tracker.chunk_update(1, 0, 5, None, now=119.0),
+            tracker.chunk_update(1, 1, 5, None, now=122.0),
+            tracker.chunk_update(1, 3, 5, 2.0, now=125.0),
+            tracker.chunk_update(1, 5, 5, 0.0, now=128.0),
+        ]
+
+        pcts = [u["progress_pct"] for u in updates]
+        elapsed = [u["elapsed_seconds"] for u in updates]
+        stage_indices = [u["stage_index"] for u in updates]
+
+        self.assertTrue(all(u["stage_total"] == 2 for u in updates))
+        self.assertEqual(stage_indices, [1, 1, 1, 1, 1, 2, 2, 2, 2, 2])
+        self.assertEqual(pcts, sorted(pcts))
+        self.assertEqual(elapsed, sorted(elapsed))
+        self.assertTrue(all(p < 100.0 for p in pcts[:-1]))
+        self.assertEqual(pcts[-1], 100.0)
+
+        # Warmup chunk 1 in Stage 1 includes Stage 2 planned ETA
+        self.assertIsNotNone(updates[2]["eta_seconds"])
+        self.assertGreater(updates[2]["eta_seconds"], s2_est)
+        # Stage 1 live chunk includes Stage 2 ETA
+        self.assertAlmostEqual(updates[3]["eta_seconds"], 5.0 + s2_est, places=1)
+        # Stage 1 completion still shows Stage 2 ETA (> 0)
+        self.assertAlmostEqual(updates[4]["eta_seconds"], s2_est, places=1)
+        # Stage 2 loading holds Stage 1 completion % and reports Stage 2 ETA
+        self.assertEqual(updates[5]["progress_pct"], updates[4]["progress_pct"])
+        self.assertAlmostEqual(updates[5]["eta_seconds"], s2_est, places=1)
+        # Stage 2 warmup chunk 1 uses empirical fallback ETA
+        self.assertIsNotNone(updates[7]["eta_seconds"])
+        self.assertGreater(updates[7]["eta_seconds"], 0.0)
+        # Stage 2 final chunk finishes at 100% / ETA 0.0
+        self.assertEqual(updates[-1]["eta_seconds"], 0.0)
+
+    def test_automatic_hybrid_split_end_to_end_progress_and_outputs(self) -> None:
+        manager: JobManager = self.app.config["JOB_MANAGER"]
+        upload_src = Path(self._tmpdir.name) / "auto_split.wav"
+        _write_mono_48k_pcm16_wav(upload_src, seconds=0.2)
+
+        with open(upload_src, "rb") as fh:
+            with self.client.post(
+                "/jobs",
+                data={
+                    "audio_file": (fh, "AutoSplit.wav"),
+                    "model": "v1-Large",
+                    "stems": ["vocals", "drums", "bass", "other"],
+                    "quality": "medium",
+                    "device": "cpu",
+                    "dtype": "float32",
+                    "split_guitar": "1",
+                    "combine_presets": ["guitar_with_vocals", "guitar_without_vocals"],
+                },
+                content_type="multipart/form-data",
+            ) as resp:
+                self.assertEqual(resp.status_code, 302)
+                job_id = resp.headers["Location"].rstrip("/").split("/")[-1]
+
+        snapshots: list[dict] = []
+        orig_update = manager._update_job
+
+        def spy_update(jid: str, **updates) -> None:
+            if jid == job_id and updates.get("stage_total") == 2:
+                snapshots.append(dict(updates))
+            orig_update(jid, **updates)
+
+        def fake_sep_with_progress(separator, waveform, sr, *, on_progress=None, **kwargs):
+            if on_progress is not None:
+                on_progress(0, 4, 0.0, None)
+                on_progress(1, 4, 1.0, None)
+                on_progress(2, 4, 2.0, 2.0)
+                on_progress(3, 4, 3.0, 1.0)
+                on_progress(4, 4, 4.0, 0.0)
+            return {
+                "vocals": torch.full_like(waveform, 0.10),
+                "drums": torch.full_like(waveform, 0.20),
+                "bass": torch.full_like(waveform, 0.30),
+                "other": torch.full_like(waveform, 0.40),
+            }
+
+        def fake_bs_split(other_wav: torch.Tensor, sr: int, *, on_progress=None, **kwargs):
+            if on_progress is not None:
+                on_progress(0, 3, 0.0, None)
+                on_progress(1, 3, 0.5, None)
+                on_progress(2, 3, 1.0, 0.5)
+                on_progress(3, 3, 1.5, 0.0)
+            g = other_wav * 0.4
+            return g, other_wav - g
+
+        with (
+            patch.object(manager, "_update_job", side_effect=spy_update),
+            patch(
+                "web.worker.StemSeparator.from_pretrained",
+                return_value=_FakeSeparator(["vocals", "drums", "bass", "other"]),
+            ),
+            patch("web.worker._separate_with_progress", side_effect=fake_sep_with_progress),
+            patch("web.worker.separate_guitar_from_other", side_effect=fake_bs_split),
+        ):
+            manager.run_job_sync(job_id)
+
+        finished = manager.get_job(job_id)
+        assert finished is not None
+        self.assertEqual(finished.status, "done", msg=f"error={finished.error} logs={finished.log_lines}")
+        self.assertEqual(finished.progress_pct, 100.0)
+        self.assertEqual(finished.eta_seconds, 0.0)
+
+        # Progress snapshots verify smooth transition from Stage 1 -> Stage 2
+        self.assertTrue(len(snapshots) >= 8)
+        stage_indices = [s["stage_index"] for s in snapshots]
+        self.assertIn(1, stage_indices)
+        self.assertIn(2, stage_indices)
+        self.assertEqual(stage_indices, sorted(stage_indices))
+
+        pcts = [s["progress_pct"] for s in snapshots]
+        elapsed = [s["elapsed_seconds"] for s in snapshots]
+        self.assertEqual(pcts, sorted(pcts))
+        self.assertEqual(elapsed, sorted(elapsed))
+
+        s1_done = [s for s in snapshots if s["stage_index"] == 1 and s["chunks_done"] == 4][-1]
+        s2_load = [s for s in snapshots if s["stage_index"] == 2 and s["chunks_done"] == 0][0]
+        self.assertIsNotNone(s1_done["eta_seconds"])
+        self.assertGreater(s1_done["eta_seconds"], 0.0)
+        self.assertIsNotNone(s2_load["eta_seconds"])
+        self.assertGreater(s2_load["eta_seconds"], 0.0)
+        self.assertGreaterEqual(s2_load["progress_pct"], s1_done["progress_pct"])
+
+        expected_files = (
+            "vocals.wav",
+            "drums.wav",
+            "bass.wav",
+            "other.wav",
+            "guitar.wav",
+            "other_no_guitar.wav",
+            "guitar_backing_with_vocals.wav",
+            "guitar_backing_without_vocals.wav",
+        )
+        folder = Path(finished.final_folder)
+        for fname in expected_files:
+            self.assertIn(fname, finished.output_files)
+            self.assertEqual(_read_wav_fmt_header(folder / fname), (3, 2, 44100, 32), msg=fname)
+
+        # Verify backing track uses other_no_guitar (0.10 + 0.20 + 0.30 + 0.24 = 0.84)
+        mix, _ = load_audio(folder / "guitar_backing_with_vocals.wav")
+        v, _ = load_audio(folder / "vocals.wav")
+        d, _ = load_audio(folder / "drums.wav")
+        b, _ = load_audio(folder / "bass.wav")
+        ong, _ = load_audio(folder / "other_no_guitar.wav")
+        torch.testing.assert_close(mix, v + d + b + ong, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

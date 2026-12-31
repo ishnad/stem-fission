@@ -109,9 +109,9 @@
                         {% set split_guitar_checked = (form.get('split_guitar') == '1') if form else cfg.split_guitar_default %}
                         <label>
                             <input type="checkbox" name="split_guitar" value="1" {% if split_guitar_checked %}checked{% endif %}>
-                            <strong>Hybrid Guitar Split</strong> (<span class="mono">BS-RoFormer-SW</span> on <span class="mono">other.wav</span>)
+                            <strong>Auto Hybrid Guitar Split</strong> (<span class="mono">BS-RoFormer-SW</span> on <span class="mono">other.wav</span>)
                         </label>
-                        <div class="hint">Separates <span class="mono">guitar.wav</span> and <span class="mono">other_no_guitar.wav</span> (keeps organ/piano/keys). Auto-upgrades Guitar Backing Track mixes.</div>
+                        <div class="hint">Runs automatically right after Stem Fission finishes to split <span class="mono">other.wav</span> into <span class="mono">guitar.wav</span> and <span class="mono">other_no_guitar.wav</span> (keeps organ/piano/keys). Auto-upgrades Guitar Backing Track mixes (requires <span class="mono">other.wav</span>; uncheck if extracting vocals/drums/bass only).</div>
                     </div>
                 </td>
             </tr>
@@ -154,7 +154,7 @@
                         </label>
                     </div>
                     {% endfor %}
-                    <div class="hint">Auto-creates combined Stereo 44100 Hz 32-bit float WAVs after extraction (auto-selects needed stems). Note: in 4-stem models, <span class="mono">other</span> holds guitar plus any keyboards/synths. You can also combine any stems later on the job page.</div>
+                    <div class="hint">Auto-creates combined Stereo 44100 Hz 32-bit float WAVs after extraction (auto-selects needed stems). When Auto Hybrid Guitar Split is checked, Guitar Backing Tracks automatically include <span class="mono">other_no_guitar.wav</span> so organ/piano/keys stay intact. You can also combine any stems later on the job page.</div>
                 </td>
             </tr>
             <tr>
@@ -214,11 +214,11 @@
                 <div class="hint mono">{{ job.final_folder }}</div>
                 {% endif %}
             </td>
-            <td class="mono">{{ job.model }}{% if job.low_vram %}<div class="hint">low-vram</div>{% elif job.compile_model %}<div class="hint">fast</div>{% endif %}</td>
+            <td class="mono">{{ job.model }}{% if job.low_vram or job.compile_model or job.split_guitar %}<div class="hint">{% if job.low_vram %}low-vram{% elif job.compile_model %}fast{% endif %}{% if job.split_guitar %}{% if job.low_vram or job.compile_model %}+{% endif %}guitar{% endif %}</div>{% endif %}</td>
             <td><span class="status-{{ job.status }}">[{{ job.status|upper }}]</span></td>
             <td>
                 {{ job.stage }}
-                {% if job.status == 'running' and job.progress_pct > 0 %}
+                {% if job.status == 'running' and (job.progress_pct > 0 or job.chunks_total > 0) %}
                 <div class="progress-track" style="max-width: 170px; height: 10px; margin-top: 3px;">
                     <div class="progress-fill" style="width: {{ job.progress_pct }}%;"></div>
                 </div>

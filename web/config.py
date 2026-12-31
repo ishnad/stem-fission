@@ -35,7 +35,7 @@ class AppConfig:
     cf_access_aud: str = ""
     compile_model_default: bool = True
     low_vram_default: bool = False
-    split_guitar_default: bool = False
+    split_guitar_default: bool = True
     yt_dlp_remote_components: bool = True
 
 
@@ -86,7 +86,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         merged["require_cf_access"] = bool(merged.get("require_cf_access", True))
         merged["compile_model_default"] = bool(merged.get("compile_model_default", True))
         merged["low_vram_default"] = bool(merged.get("low_vram_default", False))
-        merged["split_guitar_default"] = bool(merged.get("split_guitar_default", False))
+        merged["split_guitar_default"] = bool(merged.get("split_guitar_default", True))
         merged["yt_dlp_remote_components"] = bool(merged.get("yt_dlp_remote_components", True))
         return AppConfig(**merged)
 
