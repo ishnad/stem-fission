@@ -32,6 +32,7 @@ import stem_fission.separator as _sep_mod
 from stem_fission import StemSeparator, load_audio, save_wav
 from stem_fission.pipeline import CHUNK_LENGTH
 from stem_fission.separator import CHANNELS, HEAD_DIM, HOP_LENGTH, SAMPLE_RATE, SpectralAttention, TransformerBlock
+from web.bs_roformer import separate_guitar_from_other
 from web.config import AppConfig, DATA_DIR, JOBS_PATH, TMP_DIR, validate_output_dir
 
 os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", str(DATA_DIR / "inductor_cache"))
@@ -80,12 +81,39 @@ _PROTECTED_STEM_FILENAMES = frozenset(
         "drums.wav",
         "bass.wav",
         "other.wav",
+        "guitar.wav",
+        "other_no_guitar.wav",
         "reverb.wav",
         "vocals_dry.wav",
         "vocals_reverb.wav",
         "source.wav",
     }
 )
+
+
+def resolve_combine_preset(preset_key: str, available_files: list[str] | set[str]) -> tuple[list[str], str]:
+    """Resolves a backing-track preset to its source WAV filenames and description.
+
+    When Hybrid Guitar Split has produced ``other_no_guitar.wav``, guitar backing track
+    presets automatically include it so organ/piano/keys stay intact.
+    """
+    spec = COMBINE_PRESETS[preset_key]
+    available = set(available_files)
+    if preset_key == "guitar_with_vocals":
+        if "other_no_guitar.wav" in available:
+            return (
+                ["vocals.wav", "drums.wav", "bass.wav", "other_no_guitar.wav"],
+                "vocals + drums + bass + other_no_guitar — keeps organ/piano/keys",
+            )
+        return (["vocals.wav", "drums.wav", "bass.wav"], "vocals + drums + bass — without other")
+    if preset_key == "guitar_without_vocals":
+        if "other_no_guitar.wav" in available:
+            return (
+                ["drums.wav", "bass.wav", "other_no_guitar.wav"],
+                "drums + bass + other_no_guitar — keeps organ/piano/keys",
+            )
+        return (["drums.wav", "bass.wav"], "drums + bass — without vocals & other")
+    return ([f"{s}.wav" for s in spec["stems"]], str(spec["description"]))
 
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -815,6 +843,7 @@ class Job:
     save_source_wav: bool
     output_dir: str
     combine_presets: list[str] = field(default_factory=list)
+    split_guitar: bool = False
     youtube_url: str = ""
     upload_path: str = ""
     weights_dir: str = ""
@@ -861,7 +890,7 @@ class JobManager:
         self.tmp_dir = tmp_dir or TMP_DIR
         self._config_loader = config_loader
         self._lock = threading.Lock()
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._queue: queue.Queue[tuple | None] = queue.Queue()
         self._jobs: dict[str, Job] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_procs: dict[str, subprocess.Popen] = {}
@@ -931,6 +960,7 @@ class JobManager:
         save_source_wav: bool,
         output_dir: str,
         combine_presets: list[str] | None = None,
+        split_guitar: bool = False,
         youtube_url: str = "",
         upload_path: str = "",
         weights_dir: str = "",
@@ -955,6 +985,7 @@ class JobManager:
             save_source_wav=save_source_wav,
             output_dir=output_dir,
             combine_presets=list(combine_presets or []),
+            split_guitar=split_guitar,
             youtube_url=youtube_url,
             upload_path=upload_path,
             weights_dir=weights_dir,
@@ -967,7 +998,7 @@ class JobManager:
             self._jobs[job.id] = job
             self._cancel_events[job.id] = threading.Event()
             self._save_jobs_locked()
-        self._queue.put(job.id)
+        self._queue.put(("run", job.id))
         return job
 
     def list_jobs(self) -> list[Job]:
@@ -992,11 +1023,17 @@ class JobManager:
             event.set()
             stamp = datetime.now().strftime("%H:%M:%S")
             if job.status == "queued":
-                job.status = "cancelled"
-                job.stage = "Cancelled"
-                job.eta_seconds = None
-                job.finished_at = _now_iso()
-                job.log_lines.append(f"[{stamp}] Job cancelled while queued.")
+                if job.final_folder and job.output_files:
+                    job.status = "done"
+                    job.stage = "Done"
+                    job.eta_seconds = 0.0
+                    job.log_lines.append(f"[{stamp}] Queued post-extraction guitar split cancelled.")
+                else:
+                    job.status = "cancelled"
+                    job.stage = "Cancelled"
+                    job.eta_seconds = None
+                    job.finished_at = _now_iso()
+                    job.log_lines.append(f"[{stamp}] Job cancelled while queued.")
             else:
                 job.stage = "Cancelling..."
                 job.log_lines.append(f"[{stamp}] Cancellation requested...")
@@ -1091,15 +1128,157 @@ class JobManager:
                 job.log_lines = job.log_lines[-_MAX_LOG_LINES:]
             self._save_jobs_locked()
 
+    def enqueue_guitar_split(self, job_id: str, *, auto_guitar_mixes: bool = True) -> tuple[bool, str]:
+        """Queues a post-extraction BS-RoFormer-SW guitar split on an existing job's other.wav."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return False, "Job not found."
+            if job.status != "done" or not job.final_folder:
+                return False, "Hybrid Guitar Split can only run on a completed job."
+            if "other.wav" not in job.output_files:
+                return False, "This job does not have an other.wav stem to split."
+            other_path = Path(job.final_folder) / "other.wav"
+            if not other_path.is_file():
+                return False, f"other.wav not found on disk: {other_path}"
+            stamp = datetime.now().strftime("%H:%M:%S")
+            job.status = "queued"
+            job.stage = "Queued: Hybrid Guitar Split (BS-RoFormer-SW)"
+            job.chunks_done = 0
+            job.chunks_total = 0
+            job.progress_pct = 0.0
+            job.elapsed_seconds = 0.0
+            job.eta_seconds = None
+            job.error = ""
+            job.log_lines.append(f"[{stamp}] Queued Hybrid Guitar Split (BS-RoFormer-SW on other.wav).")
+            if len(job.log_lines) > _MAX_LOG_LINES:
+                job.log_lines = job.log_lines[-_MAX_LOG_LINES:]
+            self._cancel_events[job_id] = threading.Event()
+            self._save_jobs_locked()
+        self._queue.put(("split_guitar", job_id, auto_guitar_mixes))
+        return True, ""
+
     def _worker_loop(self) -> None:
         while True:
-            job_id = self._queue.get()
+            item = self._queue.get()
             try:
-                if job_id is None:
+                if item is None:
                     return
-                self.run_job_sync(job_id)
+                if isinstance(item, tuple):
+                    kind = item[0]
+                    if kind == "run":
+                        self.run_job_sync(item[1])
+                    elif kind == "split_guitar":
+                        self.run_guitar_split_sync(item[1], auto_guitar_mixes=bool(item[2]))
+                else:
+                    self.run_job_sync(item)
             finally:
                 self._queue.task_done()
+
+    def run_guitar_split_sync(self, job_id: str, *, auto_guitar_mixes: bool = True) -> None:
+        """Runs BS-RoFormer-SW on an already-completed job's other.wav without losing existing stems."""
+        job = self.get_job(job_id)
+        if job is None or not job.final_folder:
+            return
+        cancel_event = self._get_cancel_event(job_id)
+        if cancel_event.is_set() or job.status == "done":
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
+            return
+
+        log = lambda msg: self._append_log(job_id, msg)
+        folder = Path(job.final_folder)
+        saved_files = list(job.output_files)
+        try:
+            other_path = folder / "other.wav"
+            if not other_path.is_file():
+                raise FileNotFoundError(f"other.wav not found: {other_path}")
+
+            self._update_job(
+                job_id,
+                status="running",
+                stage="Loading BS-RoFormer-SW model",
+                chunks_done=0,
+                chunks_total=0,
+                progress_pct=0.0,
+                elapsed_seconds=0.0,
+                eta_seconds=None,
+                error="",
+            )
+            log("Starting Hybrid Guitar Split (BS-RoFormer-SW) on other.wav...")
+            other_wav, sr = load_audio(other_path)
+            if sr != TARGET_SAMPLE_RATE:
+                raise ValueError(f"Expected {TARGET_SAMPLE_RATE} Hz other.wav, got {sr} Hz")
+
+            device_str = "cuda" if (job.device in ("", "auto") and torch.cuda.is_available()) else (
+                "cpu" if job.device in ("", "auto") else job.device
+            )
+            target_device = torch.device(device_str)
+            label = "Splitting guitar (BS-RoFormer-SW)"
+            guitar, other_no_guitar = separate_guitar_from_other(
+                other_wav,
+                TARGET_SAMPLE_RATE,
+                device=target_device,
+                weights_dir=job.weights_dir.strip() or None,
+                cancel_event=cancel_event,
+                cancel_exc=JobCancelledError,
+                on_progress=self._make_progress_callback(job_id, label, log),
+                log_cb=log,
+            )
+
+            guitar_path = folder / "guitar.wav"
+            other_ng_path = folder / "other_no_guitar.wav"
+            save_wav(guitar_path, guitar.to("cpu", torch.float32).contiguous(), TARGET_SAMPLE_RATE)
+            save_wav(other_ng_path, other_no_guitar.to("cpu", torch.float32).contiguous(), TARGET_SAMPLE_RATE)
+            for fname in ("guitar.wav", "other_no_guitar.wav"):
+                if fname not in saved_files:
+                    saved_files.append(fname)
+            log("Saved guitar.wav and other_no_guitar.wav (Stereo, 44100 Hz, 32-bit float)")
+
+            if auto_guitar_mixes:
+                for preset_key in ("guitar_with_vocals", "guitar_without_vocals"):
+                    req_files, desc = resolve_combine_preset(preset_key, saved_files)
+                    if all((folder / f).is_file() for f in req_files):
+                        dest = combine_wav_stems(folder, req_files, COMBINE_PRESETS[preset_key]["filename"])
+                        if dest.name not in saved_files:
+                            saved_files.append(dest.name)
+                        log(f"Updated {dest.name} ({desc}) (Stereo, {TARGET_SAMPLE_RATE} Hz, 32-bit float)")
+
+            self._update_job(
+                job_id,
+                status="done",
+                stage="Done",
+                progress_pct=100.0,
+                eta_seconds=0.0,
+                output_files=saved_files,
+                error="",
+            )
+            log("Hybrid Guitar Split complete.")
+        except JobCancelledError as exc:
+            log(f"CANCELLED: {exc or 'Hybrid Guitar Split cancelled.'}")
+            self._update_job(
+                job_id,
+                status="done",
+                stage="Done",
+                eta_seconds=0.0,
+                output_files=saved_files,
+                error="Hybrid Guitar Split cancelled (original stems kept).",
+            )
+        except Exception as exc:
+            msg = str(exc) or exc.__class__.__name__
+            log(f"ERROR (Hybrid Guitar Split): {msg}")
+            self._update_job(
+                job_id,
+                status="done",
+                stage="Done",
+                eta_seconds=0.0,
+                output_files=saved_files,
+                error=f"Hybrid Guitar Split failed: {msg} (original stems kept).",
+            )
+        finally:
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
+            _release_gpu_memory()
 
     def _make_progress_callback(self, job_id: str, label: str, log: Callable[[str], None]) -> Callable[[int, int, float, float | None], None]:
         last_logged_bucket = -1
@@ -1147,6 +1326,7 @@ class JobManager:
         dereverb_sep = None
         stems_out = None
         vocals_tensor = None
+        other_tensor = None
         final_folder: Path | None = None
         created_final_folder = False
 
@@ -1169,6 +1349,8 @@ class JobManager:
                 mode_flags.append("fast_compile=yes")
             if job.low_vram:
                 mode_flags.append("low_vram=yes")
+            if job.split_guitar:
+                mode_flags.append("split_guitar=yes")
             mode_note = (", " + ", ".join(mode_flags)) if mode_flags else ""
             log(f"Started job {job_id} ({job.model}, stems={', '.join(job.stems)}, quality={job.quality or 'default'}{mode_note})")
 
@@ -1288,6 +1470,14 @@ class JobManager:
                 and job.model in ("v1-Large", "v1-Small")
                 and "vocals" in stems_out
             )
+            run_split_guitar = (
+                job.split_guitar
+                and job.model in ("v1-Large", "v1-Small")
+                and "other" in stems_out
+            )
+            if run_split_guitar:
+                other_tensor = stems_out["other"].to("cpu", torch.float32).contiguous()
+
             if run_dereverb:
                 if cancel_event.is_set():
                     raise JobCancelledError("Cancelled before dereverb pass.")
@@ -1340,6 +1530,52 @@ class JobManager:
                         saved_files.append(out_file.name)
                         log(f"Saved {out_file.name} (Stereo, {TARGET_SAMPLE_RATE} Hz, 32-bit float)")
                 del dereverb_out
+                del dereverb_sep
+                dereverb_sep = None
+                _release_gpu_memory()
+
+            if run_split_guitar and other_tensor is not None:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Cancelled before BS-RoFormer-SW guitar split.")
+                if separator is not None:
+                    del separator
+                    separator = None
+                if stems_out is not None:
+                    del stems_out
+                    stems_out = None
+                _release_gpu_memory()
+                log("Released Stem Fission model from memory before BS-RoFormer-SW guitar split.")
+
+                self._update_job(
+                    job_id,
+                    stage="Loading BS-RoFormer-SW model",
+                    chunks_done=0,
+                    chunks_total=0,
+                    progress_pct=0.0,
+                    eta_seconds=None,
+                )
+                bs_device_str = "cuda" if (device_arg is None and torch.cuda.is_available()) else (device_arg or "cpu")
+                g_label = "Splitting guitar (BS-RoFormer-SW)"
+                guitar_wav, other_no_guitar = separate_guitar_from_other(
+                    other_tensor,
+                    TARGET_SAMPLE_RATE,
+                    device=torch.device(bs_device_str),
+                    weights_dir=weights_arg,
+                    cancel_event=cancel_event,
+                    cancel_exc=JobCancelledError,
+                    on_progress=self._make_progress_callback(job_id, g_label, log),
+                    log_cb=log,
+                )
+                save_wav(final_folder / "guitar.wav", guitar_wav.to("cpu", torch.float32).contiguous(), TARGET_SAMPLE_RATE)
+                save_wav(
+                    final_folder / "other_no_guitar.wav",
+                    other_no_guitar.to("cpu", torch.float32).contiguous(),
+                    TARGET_SAMPLE_RATE,
+                )
+                for fname in ("guitar.wav", "other_no_guitar.wav"):
+                    if fname not in saved_files:
+                        saved_files.append(fname)
+                log("Saved guitar.wav and other_no_guitar.wav (Stereo, 44100 Hz, 32-bit float)")
 
             if job.save_source_wav:
                 src_out = final_folder / "source.wav"
@@ -1350,18 +1586,14 @@ class JobManager:
             for preset_key in job.combine_presets:
                 if cancel_event.is_set():
                     raise JobCancelledError("Cancelled while combining stems.")
-                spec = COMBINE_PRESETS.get(preset_key)
-                if spec is None:
+                if preset_key not in COMBINE_PRESETS:
                     continue
-                req_files = [f"{s}.wav" for s in spec["stems"]]
+                req_files, desc = resolve_combine_preset(preset_key, saved_files)
                 if all((final_folder / f).is_file() for f in req_files):
-                    dest = combine_wav_stems(final_folder, req_files, spec["filename"])
+                    dest = combine_wav_stems(final_folder, req_files, COMBINE_PRESETS[preset_key]["filename"])
                     if dest.name not in saved_files:
                         saved_files.append(dest.name)
-                    log(
-                        f"Combined {dest.name} ({' + '.join(spec['stems'])}) "
-                        f"(Stereo, {TARGET_SAMPLE_RATE} Hz, 32-bit float)"
-                    )
+                    log(f"Combined {dest.name} ({desc}) (Stereo, {TARGET_SAMPLE_RATE} Hz, 32-bit float)")
 
             self._update_job(
                 job_id,
@@ -1413,5 +1645,7 @@ class JobManager:
                 del stems_out
             if vocals_tensor is not None:
                 del vocals_tensor
+            if other_tensor is not None:
+                del other_tensor
             _release_gpu_memory()
             shutil.rmtree(job_tmp, ignore_errors=True)

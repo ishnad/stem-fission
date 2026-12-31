@@ -34,6 +34,7 @@
                 device={{ job.device }},
                 dtype={{ job.dtype }}
                 {% if job.dereverb_vocals %}, dereverb_vocals=yes{% endif %}
+                {% if job.split_guitar %}, split_guitar=yes{% endif %}
                 {% if job.save_source_wav %}, save_source_wav=yes{% endif %}
                 {% if job.combine_presets %}, combine_presets={{ job.combine_presets|join('+') }}{% endif %}
                 {% if job.compile_model and not job.low_vram %}, compile_model=yes{% endif %}
@@ -108,6 +109,29 @@
     </table>
 </fieldset>
 
+{% if 'other.wav' in job.output_files %}
+<fieldset>
+    <legend>Hybrid Guitar Split (BS-RoFormer-SW)</legend>
+    <p style="margin-top: 0;">
+        Splits <span class="mono">other.wav</span> into <span class="mono">guitar.wav</span> and
+        <span class="mono">other_no_guitar.wav</span> (exact residual, preserving Hammond organ, piano, and synths)
+        without re-running Stem Fission.
+    </p>
+    <form method="post" action="{{ url_for('split_guitar_job', job_id=job.id) }}">
+        <div style="margin-bottom: 8px;">
+            <label>
+                <input type="checkbox" name="auto_guitar_mixes" value="1" checked>
+                Auto-create/update Guitar Backing Tracks (with &amp; without vocals, keeping organ/piano/keys)
+            </label>
+        </div>
+        <button type="submit">
+            {% if 'guitar.wav' in job.output_files %}Re-run Guitar Split on other.wav{% else %}Split Guitar from other.wav{% endif %}
+        </button>
+        <span class="hint">First run auto-downloads <span class="mono">BS-Rofo-SW-Fixed.ckpt</span> (~667 MB, SHA256-verified).</span>
+    </form>
+</fieldset>
+{% endif %}
+
 <fieldset>
     <legend>Combine Stems (Backing Track Builder)</legend>
     <table class="data-table" style="margin-bottom: 10px;">
@@ -116,32 +140,23 @@
             <th style="width: 190px;">Output File</th>
             <th style="width: 120px;">Action</th>
         </tr>
-        {% set ns = namespace(any_preset=false) %}
-        {% for key, spec in combine_presets.items() %}
-            {% set req = namespace(ok=true) %}
-            {% for s in spec.stems %}
-                {% if (s ~ '.wav') not in job.output_files %}
-                    {% set req.ok = false %}
-                {% endif %}
-            {% endfor %}
-            {% if req.ok %}
-                {% set ns.any_preset = true %}
+        {% if resolved_presets %}
+            {% for preset in resolved_presets %}
                 <tr class="{% if loop.index is even %}alt{% endif %}">
                     <td>
-                        <strong>{{ spec.label }}</strong>
-                        <div class="hint">{{ spec.description }}</div>
+                        <strong>{{ preset.label }}</strong>
+                        <div class="hint">{{ preset.description }}</div>
                     </td>
-                    <td class="mono">{{ spec.filename }}</td>
+                    <td class="mono">{{ preset.filename }}</td>
                     <td>
                         <form class="inline-form" method="post" action="{{ url_for('combine_job', job_id=job.id) }}">
-                            <input type="hidden" name="preset" value="{{ key }}">
+                            <input type="hidden" name="preset" value="{{ preset.key }}">
                             <button type="submit" class="btn-small">Create Mix</button>
                         </form>
                     </td>
                 </tr>
-            {% endif %}
-        {% endfor %}
-        {% if not ns.any_preset %}
+            {% endfor %}
+        {% else %}
         <tr><td colspan="3">Not enough standard stems available in this job for preset backing tracks.</td></tr>
         {% endif %}
     </table>

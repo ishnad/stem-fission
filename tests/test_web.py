@@ -33,6 +33,7 @@ from web.config import (
     normalize_team_domain,
     save_config,
 )
+from web.bs_roformer import BSRoformer, GUITAR_STEM_INDEX, separate_guitar_from_other
 from web.worker import (
     JobManager,
     _apply_compiled_separators,
@@ -41,6 +42,7 @@ from web.worker import (
     _separate_with_progress,
     combine_wav_stems,
     format_duration,
+    resolve_combine_preset,
     sanitize_folder_name,
     unique_output_folder,
 )
@@ -849,6 +851,144 @@ class StemCombinerTest(unittest.TestCase):
                 self.assertIn("guitar_backing_without_vocals.wav", names)
                 self.assertIn("instrumental_no_vocals.wav", names)
                 self.assertIn("vocals_plus_bass.wav", names)
+
+
+class HybridGuitarSplitTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        root = Path(self._tmpdir.name)
+        self.cfg_path = root / "config.json"
+        self.jobs_path = root / "jobs.json"
+        self.tmp_dir = root / "tmp"
+        self.out_dir = root / "stems"
+        save_config(AppConfig(output_dir=str(self.out_dir)), self.cfg_path)
+        self.app = create_app(
+            config_path=self.cfg_path,
+            jobs_path=self.jobs_path,
+            tmp_dir=self.tmp_dir,
+            start_worker=False,
+        )
+        self.client = self.app.test_client()
+
+    def test_bs_roformer_architecture_keys_and_residual(self) -> None:
+        torch.manual_seed(0)
+        tiny = BSRoformer(
+            dim=16,
+            depth=1,
+            stereo=True,
+            num_stems=6,
+            time_transformer_depth=1,
+            freq_transformer_depth=1,
+            freqs_per_bands=(512, 513),
+            dim_head=8,
+            heads=2,
+            attn_dropout=0.0,
+            ff_dropout=0.0,
+            mask_estimator_depth=2,
+            mlp_expansion_factor=2,
+        ).eval()
+        keys = set(tiny.state_dict().keys())
+        self.assertIn("layers.0.0.layers.0.0.rotary_embed.freqs", keys)
+        self.assertIn("band_split.to_features.0.0.gamma", keys)
+        self.assertIn("mask_estimators.4.to_freqs.0.0.0.weight", keys)
+        self.assertIn("final_norm.gamma", keys)
+
+        other = 0.1 * torch.randn(2, 44100)
+        out = tiny(other.unsqueeze(0), active_stem_ids=[GUITAR_STEM_INDEX])
+        self.assertEqual(out.shape, (1, 1, 2, 44100))
+
+        progress: list[tuple[int, int]] = []
+        guitar, other_no_guitar = separate_guitar_from_other(
+            other,
+            44100,
+            device=torch.device("cpu"),
+            chunk_size=22050,
+            overlap=2,
+            model=tiny,
+            on_progress=lambda d, t, _e, _eta: progress.append((d, t)),
+        )
+        self.assertEqual(guitar.shape, other.shape)
+        self.assertEqual(other_no_guitar.shape, other.shape)
+        torch.testing.assert_close(guitar + other_no_guitar, other, rtol=1e-5, atol=1e-5)
+        self.assertGreaterEqual(len(progress), 2)
+
+        # Cancel event aborts before running
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(RuntimeError):
+            separate_guitar_from_other(other, 44100, device=torch.device("cpu"), cancel_event=ev, model=tiny)
+
+    def test_resolve_combine_preset_switches_with_other_no_guitar(self) -> None:
+        files_4stem = ["vocals.wav", "drums.wav", "bass.wav", "other.wav"]
+        req1, desc1 = resolve_combine_preset("guitar_with_vocals", files_4stem)
+        self.assertEqual(req1, ["vocals.wav", "drums.wav", "bass.wav"])
+        self.assertIn("without other", desc1)
+
+        files_hybrid = [*files_4stem, "guitar.wav", "other_no_guitar.wav"]
+        req2, desc2 = resolve_combine_preset("guitar_with_vocals", files_hybrid)
+        self.assertEqual(req2, ["vocals.wav", "drums.wav", "bass.wav", "other_no_guitar.wav"])
+        self.assertIn("organ/piano/keys", desc2)
+
+        req3, _ = resolve_combine_preset("guitar_without_vocals", files_hybrid)
+        self.assertEqual(req3, ["drums.wav", "bass.wav", "other_no_guitar.wav"])
+
+    def test_post_extraction_split_guitar_and_error_safety(self) -> None:
+        manager: JobManager = self.app.config["JOB_MANAGER"]
+        upload_src = Path(self._tmpdir.name) / "freebird_src.wav"
+        _write_mono_48k_pcm16_wav(upload_src, seconds=0.1)
+        job = manager.create_job(
+            source_type="upload",
+            source_label="FreeBird.wav",
+            upload_path=str(upload_src),
+            model="v1-Large",
+            stems=["vocals", "drums", "bass", "other"],
+            quality="medium",
+            device="cpu",
+            dtype="float32",
+            dereverb_vocals=False,
+            save_source_wav=False,
+            output_dir=str(self.out_dir),
+        )
+        with patch(
+            "web.worker.StemSeparator.from_pretrained",
+            return_value=_FakeSeparator(["vocals", "drums", "bass", "other"]),
+        ):
+            manager.run_job_sync(job.id)
+
+        with self.client.post(f"/jobs/{job.id}/split-guitar", data={"auto_guitar_mixes": "1"}) as resp:
+            self.assertEqual(resp.status_code, 302)
+
+        def fake_split(other_wav: torch.Tensor, sr: int, **kwargs):
+            g = other_wav * 0.4
+            return g, other_wav - g
+
+        with patch("web.worker.separate_guitar_from_other", side_effect=fake_split):
+            manager.run_guitar_split_sync(job.id, auto_guitar_mixes=True)
+
+        after = manager.get_job(job.id)
+        assert after is not None
+        self.assertEqual(after.status, "done")
+        for expected in (
+            "guitar.wav",
+            "other_no_guitar.wav",
+            "guitar_backing_with_vocals.wav",
+            "guitar_backing_without_vocals.wav",
+        ):
+            self.assertIn(expected, after.output_files)
+            self.assertEqual(_read_wav_fmt_header(Path(after.final_folder) / expected), (3, 2, 44100, 32))
+
+        # Error during post-split preserves status=done and all previously extracted stems
+        ok, err = manager.enqueue_guitar_split(job.id, auto_guitar_mixes=True)
+        self.assertTrue(ok, msg=err)
+        with patch("web.worker.separate_guitar_from_other", side_effect=RuntimeError("boom")):
+            manager.run_guitar_split_sync(job.id, auto_guitar_mixes=True)
+        safe = manager.get_job(job.id)
+        assert safe is not None
+        self.assertEqual(safe.status, "done")
+        self.assertIn("original stems kept", safe.error)
+        self.assertIn("vocals.wav", safe.output_files)
+        self.assertIn("guitar.wav", safe.output_files)
 
 
 if __name__ == "__main__":

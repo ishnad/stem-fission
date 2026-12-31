@@ -22,7 +22,14 @@ from web.config import (
     save_config,
     validate_output_dir,
 )
-from web.worker import COMBINE_PRESETS, JobManager, sanitize_folder_name, triton_available, validate_youtube_url
+from web.worker import (
+    COMBINE_PRESETS,
+    JobManager,
+    resolve_combine_preset,
+    sanitize_folder_name,
+    triton_available,
+    validate_youtube_url,
+)
 
 _ALLOWED_DEVICES = ("auto", "cuda", "cpu")
 _ALLOWED_DTYPES = ("auto", "bfloat16", "float32")
@@ -200,14 +207,17 @@ def create_app(
         save_source_wav = request.form.get("save_source_wav") == "1"
         compile_model = request.form.get("compile_model") == "1"
         low_vram = request.form.get("low_vram") == "1"
+        split_guitar = request.form.get("split_guitar") == "1" and model in ("v1-Large", "v1-Small")
         selected_presets: list[str] = []
         if model in ("v1-Large", "v1-Small"):
             selected_presets = [p for p in request.form.getlist("combine_presets") if p in COMBINE_PRESETS]
+            needed = set(stems)
+            if split_guitar:
+                needed.add("other")
             if selected_presets:
-                needed = set(stems)
                 for preset_key in selected_presets:
                     needed.update(COMBINE_PRESETS[preset_key]["stems"])
-                stems = [s for s in valid_stems if s in needed]
+            stems = [s for s in valid_stems if s in needed]
 
         if youtube_url:
             try:
@@ -226,6 +236,7 @@ def create_app(
                 dereverb_vocals=dereverb_vocals,
                 save_source_wav=save_source_wav,
                 combine_presets=selected_presets,
+                split_guitar=split_guitar,
                 output_dir=str(resolved_out),
                 weights_dir=cfg.weights_dir,
                 cookies_browser=cfg.yt_dlp_cookies_browser,
@@ -259,6 +270,7 @@ def create_app(
                 dereverb_vocals=dereverb_vocals,
                 save_source_wav=save_source_wav,
                 combine_presets=selected_presets,
+                split_guitar=split_guitar,
                 output_dir=str(resolved_out),
                 weights_dir=cfg.weights_dir,
                 cookies_browser=cfg.yt_dlp_cookies_browser,
@@ -269,6 +281,22 @@ def create_app(
 
         return redirect(url_for("job_detail", job_id=job.id))
 
+    def _build_resolved_presets(output_files: list[str]) -> list[dict]:
+        available = set(output_files)
+        items: list[dict] = []
+        for key, spec in COMBINE_PRESETS.items():
+            req_files, desc = resolve_combine_preset(key, available)
+            if all(f in available for f in req_files):
+                items.append(
+                    {
+                        "key": key,
+                        "label": spec["label"],
+                        "description": desc,
+                        "filename": spec["filename"],
+                    }
+                )
+        return items
+
     @app.get("/jobs/<job_id>")
     def job_detail(job_id: str):
         job = manager.get_job(job_id)
@@ -278,8 +306,29 @@ def create_app(
             "job.html",
             job=job,
             combine_presets=COMBINE_PRESETS,
+            resolved_presets=_build_resolved_presets(job.output_files),
             combine_error="",
         )
+
+    @app.post("/jobs/<job_id>/split-guitar")
+    def split_guitar_job(job_id: str):
+        job = manager.get_job(job_id)
+        if job is None:
+            return Response("Job not found.\n", status=404, mimetype="text/plain")
+        auto_mixes = request.form.get("auto_guitar_mixes") == "1"
+        ok, err = manager.enqueue_guitar_split(job_id, auto_guitar_mixes=auto_mixes)
+        if not ok:
+            return (
+                render_template(
+                    "job.html",
+                    job=manager.get_job(job_id) or job,
+                    combine_presets=COMBINE_PRESETS,
+                    resolved_presets=_build_resolved_presets(job.output_files),
+                    combine_error=err,
+                ),
+                400,
+            )
+        return redirect(url_for("job_detail", job_id=job_id))
 
     @app.post("/jobs/<job_id>/combine")
     def combine_job(job_id: str):
@@ -296,11 +345,12 @@ def create_app(
                         "job.html",
                         job=job,
                         combine_presets=COMBINE_PRESETS,
+                        resolved_presets=_build_resolved_presets(job.output_files),
                         combine_error=f"Unknown preset: {preset_key}",
                     ),
                     400,
                 )
-            source_files = [f"{s}.wav" for s in spec["stems"]]
+            source_files, _ = resolve_combine_preset(preset_key, job.output_files)
             output_name = spec["filename"]
         else:
             source_files = request.form.getlist("source_files")
@@ -308,11 +358,13 @@ def create_app(
 
         ok, filename, err = manager.combine_job_stems(job_id, source_files, output_name)
         if not ok:
+            latest = manager.get_job(job_id) or job
             return (
                 render_template(
                     "job.html",
-                    job=manager.get_job(job_id) or job,
+                    job=latest,
                     combine_presets=COMBINE_PRESETS,
+                    resolved_presets=_build_resolved_presets(latest.output_files),
                     combine_error=err,
                 ),
                 400,
@@ -443,6 +495,7 @@ def create_app(
             cf_access_aud=(request.form.get("cf_access_aud") or "").strip(),
             compile_model_default=request.form.get("compile_model_default") == "1",
             low_vram_default=request.form.get("low_vram_default") == "1",
+            split_guitar_default=request.form.get("split_guitar_default") == "1",
             yt_dlp_remote_components=request.form.get("yt_dlp_remote_components") == "1",
         )
         save_config(updated, cfg_path)

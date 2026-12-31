@@ -97,12 +97,22 @@
             <tr id="dereverb-row" {% if selected_model == 'dereverb-v1-Large' %}style="display:none;"{% endif %}>
                 <th>Extra Passes:</th>
                 <td>
-                    <label>
-                        <input type="checkbox" name="dereverb_vocals" value="1"
-                               {% if form.get('dereverb_vocals') == '1' %}checked{% endif %}>
-                        Also run <span class="mono">dereverb-v1-Large</span> on extracted vocals
-                    </label>
-                    <div class="hint">Saves additional <span class="mono">vocals_dry.wav</span> and <span class="mono">vocals_reverb.wav</span> after freeing primary model VRAM.</div>
+                    <div style="margin-bottom: 4px;">
+                        <label>
+                            <input type="checkbox" name="dereverb_vocals" value="1"
+                                   {% if form.get('dereverb_vocals') == '1' %}checked{% endif %}>
+                            Also run <span class="mono">dereverb-v1-Large</span> on extracted vocals
+                        </label>
+                        <div class="hint">Saves additional <span class="mono">vocals_dry.wav</span> and <span class="mono">vocals_reverb.wav</span> after freeing primary model VRAM.</div>
+                    </div>
+                    <div>
+                        {% set split_guitar_checked = (form.get('split_guitar') == '1') if form else cfg.split_guitar_default %}
+                        <label>
+                            <input type="checkbox" name="split_guitar" value="1" {% if split_guitar_checked %}checked{% endif %}>
+                            <strong>Hybrid Guitar Split</strong> (<span class="mono">BS-RoFormer-SW</span> on <span class="mono">other.wav</span>)
+                        </label>
+                        <div class="hint">Separates <span class="mono">guitar.wav</span> and <span class="mono">other_no_guitar.wav</span> (keeps organ/piano/keys). Auto-upgrades Guitar Backing Track mixes.</div>
+                    </div>
                 </td>
             </tr>
             <tr>
