@@ -1,0 +1,32 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html lang="en">
+<head>
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Stem Fission Utility{% endblock %}</title>
+    <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<div class="page">
+    <div class="header">
+        <h1>Stem Fission Web Utility</h1>
+        <div class="subtitle">Audio stem extractor &mdash; output format: WAV (Stereo, 44100 Hz, 32-bit float)</div>
+    </div>
+    <div class="navbar">
+        <div class="nav-links">
+            <a href="{{ url_for('index') }}">[ Extract ]</a>
+            <a href="{{ url_for('settings_get') }}">[ Settings ]</a>
+        </div>
+        <div class="nav-user">
+            User: <span class="mono">{{ auth_user or "unknown" }}</span>
+        </div>
+    </div>
+    <div class="content">
+        {% block content %}{% endblock %}
+    </div>
+    <div class="footer">
+        {{ gpu_summary }} | Stem Fission 1.0.0 | Local single-GPU queue
+    </div>
+</div>
+</body>
+</html>

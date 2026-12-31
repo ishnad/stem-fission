@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}Settings - Stem Fission Utility{% endblock %}
+{% block content %}
+
+{% if message %}
+<div class="ok-box">{{ message }}</div>
+{% endif %}
+{% if error %}
+<div class="error-box">Error: {{ error }}</div>
+{% endif %}
+
+<form method="post" action="{{ url_for('settings_post') }}">
+    <fieldset>
+        <legend>Folders &amp; yt-dlp</legend>
+        <table class="form-table">
+            <tr>
+                <th><label for="output_dir">Default Output Folder:</label></th>
+                <td>
+                    <input type="text" id="output_dir" name="output_dir" class="wide" value="{{ cfg.output_dir }}">
+                    <div class="hint">Absolute Windows path where extracted song folders are created (default: <span class="mono">C:\Users\Admin\Desktop\stems</span>).</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="weights_dir">Weights Folder:</label></th>
+                <td>
+                    <input type="text" id="weights_dir" name="weights_dir" class="wide" value="{{ cfg.weights_dir }}">
+                    <div class="hint">Optional. Leave blank to use PyTorch's default cache (<span class="mono">~/.cache/torch/hub/checkpoints</span>).</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="yt_dlp_cookies_browser">yt-dlp Browser Cookies:</label></th>
+                <td>
+                    <select id="yt_dlp_cookies_browser" name="yt_dlp_cookies_browser">
+                        {% for b in browsers %}
+                        <option value="{{ b }}" {% if cfg.yt_dlp_cookies_browser == b %}selected{% endif %}>
+                            {{ b if b else '(none)' }}
+                        </option>
+                        {% endfor %}
+                    </select>
+                    <div class="hint">Optional. Only set this if YouTube asks for sign-in / bot verification during downloads.</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Fast Mode Default:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="compile_model_default" value="1" {% if cfg.compile_model_default %}checked{% endif %}>
+                        Enable Fast Mode (<span class="mono">torch.compile</span> + sliced + cached RoPE) by default
+                    </label>
+                    <div class="hint">Recommended on CUDA with Triton (~1.7x faster and ~4.4 GB VRAM on v1-Large; auto-skipped on v1-Small/CPU).</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Ultra Low-VRAM Default:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="low_vram_default" value="1" {% if cfg.low_vram_default %}checked{% endif %}>
+                        Enable Ultra Low-VRAM CPU offload by default
+                    </label>
+                    <div class="hint">Moves inactive encoder/separator networks to CPU between batches. Only needed when under ~5 GB VRAM is free; overrides Fast Mode.</div>
+                </td>
+            </tr>
+            <tr>
+                <th>yt-dlp Challenge Solver:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="yt_dlp_remote_components" value="1" {% if cfg.yt_dlp_remote_components %}checked{% endif %}>
+                        Allow <span class="mono">--remote-components ejs:github</span> for YouTube JS challenges
+                    </label>
+                    <div class="hint">Prevents the YouTube n-challenge solver skipped warning and missing format issues.</div>
+                </td>
+            </tr>
+        </table>
+    </fieldset>
+
+    <fieldset>
+        <legend>Cloudflare Access &amp; Tunnel</legend>
+        <table class="form-table">
+            <tr>
+                <th><label for="public_hostname">Public Hostname:</label></th>
+                <td>
+                    <input type="text" id="public_hostname" name="public_hostname" class="wide" value="{{ cfg.public_hostname }}">
+                    <div class="hint">Displayed on startup and status messages (for example, <span class="mono">stems.danish-khalled.com</span>).</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Require Cloudflare Access:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="require_cf_access" value="1" {% if cfg.require_cf_access %}checked{% endif %}>
+                        Reject proxied requests without Cloudflare Access login headers
+                    </label>
+                    <div class="hint">Direct local requests to <span class="mono">http://127.0.0.1:{{ cfg.port }}</span> are always allowed on this PC.</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="cf_access_team_domain">Access Team Domain:</label></th>
+                <td>
+                    <input type="text" id="cf_access_team_domain" name="cf_access_team_domain" class="wide"
+                           value="{{ cfg.cf_access_team_domain }}" placeholder="yourteam.cloudflareaccess.com">
+                    <div class="hint">Optional but recommended. Together with Audience Tag, enables cryptographic RS256 JWT verification.</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="cf_access_aud">Access Audience (AUD) Tag:</label></th>
+                <td>
+                    <input type="text" id="cf_access_aud" name="cf_access_aud" class="wide"
+                           value="{{ cfg.cf_access_aud }}" placeholder="Copy from Zero Trust Access Application overview">
+                </td>
+            </tr>
+            <tr>
+                <th><label for="allowed_emails">Allowed Emails:</label></th>
+                <td>
+                    <textarea id="allowed_emails" name="allowed_emails" rows="3" class="wide"
+                              placeholder="you@example.com">{{ cfg.allowed_emails|join('\n') }}</textarea>
+                    <div class="hint">Optional extra allowlist (one email per line, or comma-separated). Leave blank to allow anyone approved by your Cloudflare Access policy.</div>
+                </td>
+            </tr>
+        </table>
+    </fieldset>
+
+    <input type="submit" value="Save Settings">
+</form>
+
+{% endblock %}

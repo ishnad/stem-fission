@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}403 Forbidden - Stem Fission Utility{% endblock %}
+{% block content %}
+<fieldset>
+    <legend>403 Forbidden &mdash; Cloudflare Access Required</legend>
+    <p>{{ reason }}</p>
+    <p class="hint">
+        Public hostname: <span class="mono">{{ public_hostname }}</span>.
+        Configure a Cloudflare Zero Trust Access application on this hostname before exposing it via Cloudflare Tunnel.
+    </p>
+</fieldset>
+{% endblock %}

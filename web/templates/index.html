@@ -1,0 +1,301 @@
+{% extends "base.html" %}
+{% block title %}Extract Stems - Stem Fission Utility{% endblock %}
+{% block content %}
+
+{% if error %}
+<div class="error-box">Error: {{ error }}</div>
+{% endif %}
+
+<form method="post" action="{{ url_for('submit_job') }}" enctype="multipart/form-data">
+    <fieldset>
+        <legend>New Extraction Job</legend>
+        <table class="form-table">
+            <tr>
+                <th><label for="youtube_url">YouTube URL:</label></th>
+                <td>
+                    <input type="url" id="youtube_url" name="youtube_url" class="wide"
+                           value="{{ form.get('youtube_url', '') }}"
+                           placeholder="https://www.youtube.com/watch?v=...">
+                    <div class="hint">Single videos only (--no-playlist). Downloaded audio is converted to 44100 Hz stereo 32-bit float WAV before separation.</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="audio_file">Or Upload File:</label></th>
+                <td>
+                    <input type="file" id="audio_file" name="audio_file" accept="audio/*,video/*">
+                    <div class="hint">Leave YouTube URL blank when uploading a local audio file (max 512 MB).</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="model">Model:</label></th>
+                <td>
+                    {% set selected_model = form.get('model', 'v1-Large') %}
+                    <select id="model" name="model">
+                        {% for name, spec in models.items() %}
+                        <option value="{{ name }}" {% if name == selected_model %}selected{% endif %}>
+                            {{ name }} (default quality: {{ spec.default_quality }})
+                        </option>
+                        {% endfor %}
+                    </select>
+                    <div class="hint">
+                        v1-Large: best quality (~7 GB VRAM) | v1-Small: ~40x faster (~4 GB VRAM) | dereverb-v1-Large: for isolated vocals (~7 GB VRAM)
+                    </div>
+                </td>
+            </tr>
+            <tr>
+                <th>Stems to Write:</th>
+                <td>
+                    {% for name, spec in models.items() %}
+                    <div class="stem-group" data-model-stems="{{ name }}" {% if name != selected_model %}style="display:none;"{% endif %}>
+                        {% for stem in spec.stems %}
+                        <label>
+                            <input type="checkbox" name="stems" value="{{ stem }}"
+                                   {% if name != selected_model %}disabled{% endif %}
+                                   checked>
+                            {{ stem }}
+                        </label>
+                        {% endfor %}
+                    </div>
+                    {% endfor %}
+                    <div class="hint">For v1-Large, extracting only vocals/drums/bass takes ~1/3 the time. Leave all checked to write every stem.</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="quality">Quality Preset:</label></th>
+                <td>
+                    {% set selected_quality = form.get('quality', '') %}
+                    <select id="quality" name="quality">
+                        <option value="" {% if selected_quality == '' %}selected{% endif %}>Model default</option>
+                        {% for q in qualities %}
+                        <option value="{{ q }}" {% if selected_quality == q %}selected{% endif %}>{{ q }}</option>
+                        {% endfor %}
+                    </select>
+                    <span class="hint" id="quality-hint"></span>
+                    <div class="hint">medium: fastest | high: 3 passes, 2x overlap (v1-Large) | highest: 3 passes, 4x overlap</div>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="device">Device / Precision:</label></th>
+                <td>
+                    {% set selected_device = form.get('device', 'auto') %}
+                    <select id="device" name="device">
+                        {% for d in devices %}
+                        <option value="{{ d }}" {% if selected_device == d %}selected{% endif %}>{{ d }}</option>
+                        {% endfor %}
+                    </select>
+                    &nbsp;&nbsp;
+                    <label for="dtype"><strong>Precision:</strong></label>
+                    {% set selected_dtype = form.get('dtype', 'auto') %}
+                    <select id="dtype" name="dtype">
+                        {% for dt in dtypes %}
+                        <option value="{{ dt }}" {% if selected_dtype == dt %}selected{% endif %}>{{ dt }}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="hint">auto uses CUDA bfloat16 when a GPU is available, otherwise CPU float32.</div>
+                </td>
+            </tr>
+            <tr id="dereverb-row" {% if selected_model == 'dereverb-v1-Large' %}style="display:none;"{% endif %}>
+                <th>Extra Passes:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="dereverb_vocals" value="1"
+                               {% if form.get('dereverb_vocals') == '1' %}checked{% endif %}>
+                        Also run <span class="mono">dereverb-v1-Large</span> on extracted vocals
+                    </label>
+                    <div class="hint">Saves additional <span class="mono">vocals_dry.wav</span> and <span class="mono">vocals_reverb.wav</span> after freeing primary model VRAM.</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Fast Mode:</th>
+                <td>
+                    {% set compile_checked = (form.get('compile_model') == '1') if form else cfg.compile_model_default %}
+                    <label>
+                        <input type="checkbox" name="compile_model" value="1" {% if compile_checked %}checked{% endif %}>
+                        Use <span class="mono">torch.compile</span> + frame slicing (chunk=128) + cached RoPE
+                    </label>
+                    <div class="hint">
+                        ~1.7x faster and uses ~4.4 GB reserved VRAM on v1-Large (caches compiled Triton kernels on disk; auto-skipped on v1-Small/CPU).
+                        {% if not triton_ok %} <strong>Note: Triton is not installed, so this will use eager frame slicing.</strong>{% endif %}
+                    </div>
+                </td>
+            </tr>
+            <tr>
+                <th>Ultra Low-VRAM:</th>
+                <td>
+                    {% set low_vram_checked = (form.get('low_vram') == '1') if form else cfg.low_vram_default %}
+                    <label>
+                        <input type="checkbox" name="low_vram" value="1" {% if low_vram_checked %}checked{% endif %}>
+                        Ultra Low-VRAM Offload (moves inactive models to CPU between super-batches)
+                    </label>
+                    <div class="hint">Only needed if heavy GPU apps leave under ~5 GB free VRAM; disables <span class="mono">torch.compile</span>.</div>
+                </td>
+            </tr>
+            <tr id="combine-row" {% if selected_model == 'dereverb-v1-Large' %}style="display:none;"{% endif %}>
+                <th>Backing Track Mixes:</th>
+                <td>
+                    {% set chosen_presets = form.getlist('combine_presets') if form else [] %}
+                    {% for key in ('guitar_with_vocals', 'guitar_without_vocals', 'instrumental') %}
+                    {% set preset = combine_presets[key] %}
+                    <div style="margin-bottom: 3px;">
+                        <label>
+                            <input type="checkbox" name="combine_presets" value="{{ key }}"
+                                   {% if key in chosen_presets %}checked{% endif %}>
+                            <strong>{{ preset.label }}</strong> &mdash; <span class="hint">{{ preset.description }}</span>
+                        </label>
+                    </div>
+                    {% endfor %}
+                    <div class="hint">Auto-creates combined Stereo 44100 Hz 32-bit float WAVs after extraction (auto-selects needed stems). Note: in 4-stem models, <span class="mono">other</span> holds guitar plus any keyboards/synths. You can also combine any stems later on the job page.</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Source Copy:</th>
+                <td>
+                    <label>
+                        <input type="checkbox" name="save_source_wav" value="1"
+                               {% if form.get('save_source_wav') == '1' %}checked{% endif %}>
+                        Also save normalized input as <span class="mono">source.wav</span>
+                    </label>
+                </td>
+            </tr>
+            <tr>
+                <th><label for="output_dir">Download Folder:</label></th>
+                <td>
+                    <input type="text" id="output_dir" name="output_dir" class="wide"
+                           value="{{ form.get('output_dir', cfg.output_dir) }}">
+                    <div class="hint">Stems are saved into <span class="mono">&lt;folder&gt;\&lt;video_title&gt;\&lt;stem&gt;.wav</span>. Change default in Settings.</div>
+                </td>
+            </tr>
+            <tr>
+                <th>Output Format:</th>
+                <td>
+                    <strong>WAV &mdash; Stereo (2 channels), 44100 Hz, 32-bit float</strong>
+                    <div class="hint">Locked to match your configured audio options (RIFF WAVE IEEE float, 44100 Hz, stereo).</div>
+                </td>
+            </tr>
+            <tr>
+                <th></th>
+                <td style="padding-top: 8px;">
+                    <input type="submit" value="Start Extraction">
+                </td>
+            </tr>
+        </table>
+    </fieldset>
+</form>
+
+<fieldset>
+    <legend>Job Queue &amp; History</legend>
+    <div id="jobs-container">
+    {% if jobs %}
+    <table class="data-table">
+        <tr>
+            <th style="width: 120px;">Created</th>
+            <th>Title / Source</th>
+            <th style="width: 120px;">Model</th>
+            <th style="width: 90px;">Status</th>
+            <th style="width: 190px;">Stage / Progress</th>
+            <th style="width: 120px;">Actions</th>
+        </tr>
+        {% for job in jobs %}
+        <tr class="{% if loop.index is even %}alt{% endif %}">
+            <td class="mono">{{ job.created_at }}</td>
+            <td>
+                <a href="{{ url_for('job_detail', job_id=job.id) }}">{{ job.title or job.source_label }}</a>
+                {% if job.final_folder %}
+                <div class="hint mono">{{ job.final_folder }}</div>
+                {% endif %}
+            </td>
+            <td class="mono">{{ job.model }}{% if job.low_vram %}<div class="hint">low-vram</div>{% elif job.compile_model %}<div class="hint">fast</div>{% endif %}</td>
+            <td><span class="status-{{ job.status }}">[{{ job.status|upper }}]</span></td>
+            <td>
+                {{ job.stage }}
+                {% if job.status == 'running' and job.progress_pct > 0 %}
+                <div class="progress-track" style="max-width: 170px; height: 10px; margin-top: 3px;">
+                    <div class="progress-fill" style="width: {{ job.progress_pct }}%;"></div>
+                </div>
+                {% endif %}
+            </td>
+            <td>
+                <a href="{{ url_for('job_detail', job_id=job.id) }}">View</a>
+                {% if job.status in ('queued', 'running') %}
+                |
+                <form class="inline-form" method="post" action="{{ url_for('cancel_job', job_id=job.id) }}">
+                    <input type="hidden" name="next" value="/">
+                    <button type="submit" class="btn-small">Cancel</button>
+                </form>
+                {% elif job.status in ('done', 'error', 'cancelled') %}
+                |
+                <form class="inline-form" method="post" action="{{ url_for('delete_job', job_id=job.id) }}">
+                    <button type="submit" class="btn-small">Remove</button>
+                </form>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+    </table>
+    {% else %}
+    <div>No jobs queued yet.</div>
+    {% endif %}
+    </div>
+</fieldset>
+
+<script type="text/javascript">
+(function () {
+    var modelSpecs = {{ models|tojson }};
+    var modelSelect = document.getElementById("model");
+    var qualityHint = document.getElementById("quality-hint");
+    var dereverbRow = document.getElementById("dereverb-row");
+    var combineRow = document.getElementById("combine-row");
+    var groups = document.querySelectorAll("[data-model-stems]");
+
+    function syncModelUI() {
+        var selected = modelSelect.value;
+        for (var i = 0; i < groups.length; i++) {
+            var active = groups[i].getAttribute("data-model-stems") === selected;
+            groups[i].style.display = active ? "" : "none";
+            var inputs = groups[i].querySelectorAll("input[type='checkbox']");
+            for (var j = 0; j < inputs.length; j++) {
+                inputs[j].disabled = !active;
+            }
+        }
+        if (dereverbRow) {
+            dereverbRow.style.display = selected === "dereverb-v1-Large" ? "none" : "";
+        }
+        if (combineRow) {
+            combineRow.style.display = selected === "dereverb-v1-Large" ? "none" : "";
+        }
+        if (qualityHint && modelSpecs[selected]) {
+            qualityHint.textContent = "(default for " + selected + ": " + modelSpecs[selected].default_quality + ")";
+        }
+    }
+
+    if (modelSelect) {
+        modelSelect.addEventListener("change", syncModelUI);
+        syncModelUI();
+    }
+
+    function hasActiveJobs(list) {
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].status === "queued" || list[i].status === "running") {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    var initialActive = {% if jobs %}{% set ns = namespace(active=false) %}{% for j in jobs %}{% if j.status in ('queued', 'running') %}{% set ns.active = true %}{% endif %}{% endfor %}{{ 'true' if ns.active else 'false' }}{% else %}false{% endif %};
+    if (initialActive) {
+        var timer = setInterval(function () {
+            fetch("{{ url_for('api_jobs') }}", { credentials: "same-origin" })
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (!hasActiveJobs(data)) {
+                        clearInterval(timer);
+                    }
+                    window.location.reload();
+                })
+                .catch(function () {});
+        }, 3000);
+    }
+})();
+</script>
+{% endblock %}

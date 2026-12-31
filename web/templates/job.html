@@ -1,0 +1,259 @@
+{% extends "base.html" %}
+{% block title %}Job {{ job.id }} - Stem Fission Utility{% endblock %}
+{% block content %}
+
+<p style="margin-top: 0;"><a href="{{ url_for('index') }}">&laquo; Back to Extraction Queue</a></p>
+
+<fieldset>
+    <legend>Job {{ job.id }} Details</legend>
+    <table class="form-table">
+        <tr>
+            <th>Status:</th>
+            <td><span id="job-status" class="status-{{ job.status }}">[{{ job.status|upper }}]</span> &mdash; <span id="job-stage">{{ job.stage }}</span></td>
+        </tr>
+        <tr>
+            <th>Title:</th>
+            <td id="job-title">{{ job.title or job.source_label }}</td>
+        </tr>
+        <tr>
+            <th>Source:</th>
+            <td class="mono">
+                {% if job.source_type == 'youtube' %}
+                <a href="{{ job.youtube_url }}">{{ job.youtube_url }}</a>
+                {% else %}
+                Upload: {{ job.source_label }}
+                {% endif %}
+            </td>
+        </tr>
+        <tr>
+            <th>Options:</th>
+            <td class="mono">
+                model={{ job.model }},
+                stems={{ job.stems|join(', ') }},
+                quality={{ job.quality or 'default' }},
+                device={{ job.device }},
+                dtype={{ job.dtype }}
+                {% if job.dereverb_vocals %}, dereverb_vocals=yes{% endif %}
+                {% if job.save_source_wav %}, save_source_wav=yes{% endif %}
+                {% if job.combine_presets %}, combine_presets={{ job.combine_presets|join('+') }}{% endif %}
+                {% if job.compile_model and not job.low_vram %}, compile_model=yes{% endif %}
+                {% if job.low_vram %}, low_vram=yes{% endif %}
+            </td>
+        </tr>
+        <tr>
+            <th>Progress:</th>
+            <td>
+                <div class="progress-track">
+                    <div id="job-progress-fill" class="progress-fill" style="width: {{ job.progress_pct }}%;"></div>
+                </div>
+                <div id="job-progress-text" class="hint mono">
+                    {% if job.chunks_total > 0 %}
+                    Chunk {{ job.chunks_done }}/{{ job.chunks_total }} ({{ "%.0f"|format(job.progress_pct) }}%)
+                    | Elapsed: {{ "%.0f"|format(job.elapsed_seconds) }}s
+                    | ETA: {% if job.eta_seconds is not none %}{{ "%.0f"|format(job.eta_seconds) }}s{% else %}--{% endif %}
+                    {% elif job.progress_pct > 0 %}
+                    {{ "%.0f"|format(job.progress_pct) }}%
+                    {% else %}
+                    Waiting for progress data...
+                    {% endif %}
+                </div>
+            </td>
+        </tr>
+        <tr>
+            <th>Output Format:</th>
+            <td>WAV &mdash; Stereo (2 channels), 44100 Hz, 32-bit float</td>
+        </tr>
+        <tr>
+            <th>Created / Finished:</th>
+            <td class="mono">{{ job.created_at }} / <span id="job-finished">{{ job.finished_at or '-' }}</span></td>
+        </tr>
+        <tr>
+            <th>Saved Folder:</th>
+            <td class="mono" id="job-folder">{{ job.final_folder or job.output_dir }}</td>
+        </tr>
+    </table>
+</fieldset>
+
+{% if request.args.get('combined') %}
+<div class="ok-box">Created combined mix: <span class="mono">{{ request.args.get('combined') }}</span> (Stereo, 44100 Hz, 32-bit float WAV)</div>
+{% endif %}
+
+{% if combine_error %}
+<div class="error-box">Combine Error: {{ combine_error }}</div>
+{% endif %}
+
+{% if job.error %}
+<div class="error-box" id="job-error">Error: {{ job.error }}</div>
+{% endif %}
+
+{% if job.status == 'done' and job.output_files %}
+<fieldset>
+    <legend>Extracted Files</legend>
+    <p style="margin-top: 0;">
+        <a href="{{ url_for('download_zip', job_id=job.id) }}"><strong>[ Download All as ZIP ]</strong></a>
+    </p>
+    <table class="data-table">
+        <tr>
+            <th>Filename</th>
+            <th style="width: 240px;">Format</th>
+            <th style="width: 120px;">Action</th>
+        </tr>
+        {% for filename in job.output_files %}
+        <tr class="{% if loop.index is even %}alt{% endif %}">
+            <td class="mono">{{ filename }}</td>
+            <td>WAV (Stereo, 44100 Hz, 32-bit float)</td>
+            <td><a href="{{ url_for('download_stem', job_id=job.id, filename=filename) }}">Download</a></td>
+        </tr>
+        {% endfor %}
+    </table>
+</fieldset>
+
+<fieldset>
+    <legend>Combine Stems (Backing Track Builder)</legend>
+    <table class="data-table" style="margin-bottom: 10px;">
+        <tr>
+            <th>Preset Backing Track</th>
+            <th style="width: 190px;">Output File</th>
+            <th style="width: 120px;">Action</th>
+        </tr>
+        {% set ns = namespace(any_preset=false) %}
+        {% for key, spec in combine_presets.items() %}
+            {% set req = namespace(ok=true) %}
+            {% for s in spec.stems %}
+                {% if (s ~ '.wav') not in job.output_files %}
+                    {% set req.ok = false %}
+                {% endif %}
+            {% endfor %}
+            {% if req.ok %}
+                {% set ns.any_preset = true %}
+                <tr class="{% if loop.index is even %}alt{% endif %}">
+                    <td>
+                        <strong>{{ spec.label }}</strong>
+                        <div class="hint">{{ spec.description }}</div>
+                    </td>
+                    <td class="mono">{{ spec.filename }}</td>
+                    <td>
+                        <form class="inline-form" method="post" action="{{ url_for('combine_job', job_id=job.id) }}">
+                            <input type="hidden" name="preset" value="{{ key }}">
+                            <button type="submit" class="btn-small">Create Mix</button>
+                        </form>
+                    </td>
+                </tr>
+            {% endif %}
+        {% endfor %}
+        {% if not ns.any_preset %}
+        <tr><td colspan="3">Not enough standard stems available in this job for preset backing tracks.</td></tr>
+        {% endif %}
+    </table>
+
+    <form method="post" action="{{ url_for('combine_job', job_id=job.id) }}">
+        <table class="form-table">
+            <tr>
+                <th>Custom Mix Stems:</th>
+                <td class="stem-group">
+                    {% for filename in job.output_files %}
+                    {% if filename.lower().endswith('.wav') %}
+                    <label>
+                        <input type="checkbox" name="source_files" value="{{ filename }}">
+                        <span class="mono">{{ filename }}</span>
+                    </label>
+                    {% endif %}
+                    {% endfor %}
+                </td>
+            </tr>
+            <tr>
+                <th><label for="output_name">Output Filename:</label></th>
+                <td>
+                    <input type="text" id="output_name" name="output_name" value="custom_mix.wav" style="width: 260px;" class="mono">
+                    &nbsp;
+                    <button type="submit">Combine Selected Stems</button>
+                </td>
+            </tr>
+        </table>
+    </form>
+    <div class="hint">
+        Combined mixes are summed in 32-bit float and saved into the same folder as <strong>Stereo, 44100 Hz, 32-bit float WAV</strong> (included in Download All as ZIP).
+        Note: in 4-stem models, <span class="mono">other.wav</span> contains guitar plus any keyboards/synths.
+    </div>
+</fieldset>
+{% endif %}
+
+<fieldset>
+    <legend>Extraction Log</legend>
+    <pre id="job-log" class="log-box">{% if job.log_lines %}{{ job.log_lines|join('\n') }}{% else %}Waiting for worker...{% endif %}</pre>
+</fieldset>
+
+{% if job.status in ('queued', 'running') %}
+<form method="post" action="{{ url_for('cancel_job', job_id=job.id) }}" style="margin-bottom: 10px;">
+    <button type="submit">Cancel Job</button>
+    <span class="hint">Stops the active download/conversion or aborts between chunks and releases GPU memory.</span>
+</form>
+{% endif %}
+
+{% if job.status in ('done', 'error', 'cancelled') %}
+<form method="post" action="{{ url_for('delete_job', job_id=job.id) }}">
+    <button type="submit">Remove from History</button>
+    <span class="hint">Leaves saved .wav files on disk untouched.</span>
+</form>
+{% endif %}
+
+<script type="text/javascript">
+(function () {
+    function formatDur(sec) {
+        if (sec === null || sec === undefined || isNaN(sec)) { return "--:--"; }
+        var s = Math.max(0, Math.round(sec));
+        var h = Math.floor(s / 3600);
+        var m = Math.floor((s % 3600) / 60);
+        var r = s % 60;
+        var mm = m < 10 ? "0" + m : "" + m;
+        var rr = r < 10 ? "0" + r : "" + r;
+        return h > 0 ? (h + ":" + mm + ":" + rr) : (mm + ":" + rr);
+    }
+
+    var status = "{{ job.status }}";
+    if (status !== "queued" && status !== "running") {
+        return;
+    }
+    var timer = setInterval(function () {
+        fetch("{{ url_for('api_job', job_id=job.id) }}", { credentials: "same-origin" })
+            .then(function (r) { return r.json(); })
+            .then(function (job) {
+                var st = document.getElementById("job-status");
+                var sg = document.getElementById("job-stage");
+                var lg = document.getElementById("job-log");
+                var tt = document.getElementById("job-title");
+                var pf = document.getElementById("job-progress-fill");
+                var pt = document.getElementById("job-progress-text");
+                if (st) {
+                    st.className = "status-" + job.status;
+                    st.textContent = "[" + job.status.toUpperCase() + "]";
+                }
+                if (sg) { sg.textContent = job.stage || ""; }
+                if (tt && job.title) { tt.textContent = job.title; }
+                if (pf) {
+                    var pct = Math.max(0, Math.min(100, job.progress_pct || 0));
+                    pf.style.width = pct + "%";
+                }
+                if (pt) {
+                    if (job.chunks_total > 0) {
+                        pt.textContent = "Chunk " + job.chunks_done + "/" + job.chunks_total +
+                            " (" + Math.round(job.progress_pct || 0) + "%) | Elapsed: " +
+                            formatDur(job.elapsed_seconds) + " | ETA: " + formatDur(job.eta_seconds);
+                    } else if ((job.progress_pct || 0) > 0) {
+                        pt.textContent = Math.round(job.progress_pct) + "%";
+                    }
+                }
+                if (lg && job.log_lines && job.log_lines.length) {
+                    lg.textContent = job.log_lines.join("\n");
+                    lg.scrollTop = lg.scrollHeight;
+                }
+                if (job.status === "done" || job.status === "error" || job.status === "cancelled") {
+                    clearInterval(timer);
+                    window.location.reload();
+                }
+            })
+            .catch(function () {});
+    }, 2000);
+})();
+</script>
+{% endblock %}
